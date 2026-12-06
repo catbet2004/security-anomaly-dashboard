@@ -1,81 +1,267 @@
+import logging
 import time
-from alert_engine import(generate_alerts, store_generated_alerts)
-from store_events import (get_security_events, get_security_events_after_id, get_recent_events, get_last_event_id, save_last_event_id)
+from collections import deque
+from dataclasses import dataclass
+from ipaddress import ip_address
 
-CHECK_INTERVAL=5
-LOOKBACK_MINUTES=10
+import pandas as pd
 
-def run_analysis_worker():
-    print("Security analysis worker started.")
+from alert_engine import AUTH_EVENT_TYPES, generate_alerts
+from event_normalizer import SourceTimezones, normalize_events
+from store_events import (
+    get_events_since,
+    get_last_event_id,
+    get_security_alerts,
+    get_security_events_after_id,
+    mark_stale_alerts_inactive,
+    save_last_event_id,
+    save_or_update_alert,
+)
 
-    saved_event_id=(get_last_event_id())
+CHECK_INTERVAL = 5
+LOOKBACK_MINUTES = 10
+ALERT_INACTIVE_MINUTES = 30
+ROLLING_CONTEXT = pd.Timedelta(minutes=5)
+EVENT_CATEGORIES = dict.fromkeys(AUTH_EVENT_TYPES, "Authentication") | {
+    "firewall_block": "Firewall",
+    "web_request": "Web",
+}
+AUTH_ANOMALY_TITLE = "Unusual Authentication Activity"
+DAILY_AUTH_TITLES = {AUTH_ANOMALY_TITLE, "Possible Password Spray"}
+SEVERITY_ORDER = {"Low": 1, "Medium": 2, "High": 3}
+logger = logging.getLogger(__name__)
 
-    if saved_event_id is None:
-        
 
-        exisiting_events=get_security_events()
+@dataclass
+class PendingBatch:
+    newest_event_id: int
+    unsaved_alerts: deque
 
-        if exisiting_events.empty:
-            last_event_id=0
-
-        else:
-            last_event_id=int(exisiting_events["id"].max())
-
-        save_last_event_id(last_event_id)
-
-    else:
-        last_event_id=(saved_event_id)
-
-    print(f"Starting after event ID: "
-          f"{last_event_id}")
-
-    while True:
-        try:
-            new_events=(get_security_events_after_id(last_event_id))
-
-            if new_events.empty:
-                time.sleep(CHECK_INTERVAL)
-                continue
-
-            print(f"\nFound "
-                  f"{len(new_events)} "
-                  f"new security event(s).")
-
-            newest_event_id=int(new_events["id"].max())
-
-            recent_events=(get_recent_events(LOOKBACK_MINUTES))
-
-            print(f"Analyzing "
-                  f"{len(recent_events)}"
-                  f" recent event(s).")
-
-            alerts=generate_alerts(recent_events)
-
-            if alerts.empty:
-                print("No threats detected.")
-
+    def save(self):
+        # Keep acknowledged saves out of retries if a later alert or the checkpoint fails.
+        if self.unsaved_alerts:
+            newest_observations = _active_observations()
+            inactive_cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=ALERT_INACTIVE_MINUTES)
+        while self.unsaved_alerts:
+            alert = self.unsaved_alerts[0]
+            observed_end = alert["observed_end"]
+            key = _alert_key(alert)
+            active_end = newest_observations.get(key)
+            if observed_end < inactive_cutoff:
+                # The alert store always inserts Active incidents. Report historical hits
+                # without opening or refreshing an incident that would look current.
+                logger.info("Historical finding not opened as Active: %s (%s), observed %s to %s",
+                            alert["title"], alert["ip_address"], alert["observed_start"], observed_end)
+            elif active_end is not None and observed_end < active_end:
+                logger.info("Kept newer evidence for %s (%s): %s is older than %s",
+                            alert["title"], alert["ip_address"], observed_end, active_end)
             else:
-                print(f"{len(alerts)} "
-                      f"alert(s) detected.")
+                action = save_or_update_alert(alert)
+                newest_observations[key] = observed_end
+                logger.info("Incident %s: %s (%s)", action, alert["title"], alert["ip_address"])
+            self.unsaved_alerts.popleft()
+        save_last_event_id(self.newest_event_id)
+        return self.newest_event_id
 
-                store_generated_alerts(alerts)
 
-            last_event_id=(newest_event_id)
+def _canonical_ip(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(ip_address(value.strip()))
+    except ValueError:
+        return None
 
-            save_last_event_id(last_event_id)
 
-    
-        except KeyboardInterrupt:
-            print("\nSecurity analysis worker stopped.")
+def _usable_logs(events):
+    logs = normalize_events(events, trust_timestamp_utc=True)
+    logs["timestamp"] = logs["timestamp_utc"]
+    logs["ip_address"] = logs["ip_address"].map(_canonical_ip)
+    event_types = logs["event_type"].map(lambda value: value.strip() if isinstance(value, str) else "")
+    logs["event_type"] = event_types
+    categories = event_types.map(EVENT_CATEGORIES)
+    is_auth = categories.eq("Authentication")
+    valid_auth = (
+        logs["username"].astype("string").str.strip().fillna("").ne("")
+        & logs["status"].astype("string").str.strip().str.lower().isin(("success", "failed"))
+    )
+    usable = logs["timestamp_utc"].notna() & logs["ip_address"].notna() & (~is_auth | valid_auth)
+    unsupported = categories.isna()
+    rejected = ~unsupported & ~usable
+    uncertain_auth = (is_auth & rejected) | event_types.eq("")
+    return logs.loc[usable & ~unsupported].copy(), rejected, unsupported, uncertain_auth
 
-            break
 
-        except Exception as error:
-            print(f"Analysis worker error: "
-                f"{error}")
+def _observation_windows(timestamps, now):
+    recent_start = now - pd.Timedelta(minutes=LOOKBACK_MINUTES)
+    windows = []
+    if timestamps.gt(recent_start).any():
+        windows.append((recent_start - ROLLING_CONTEXT, now))
+    delayed_slices = timestamps[timestamps.le(recent_start)].dt.floor(ROLLING_CONTEXT).unique()
+    windows.extend((start - ROLLING_CONTEXT, min(start + 2 * ROLLING_CONTEXT, now)) for start in delayed_slices)
+    return windows
 
-        time.sleep(CHECK_INTERVAL)
+
+def _alert_key(alert):
+    return alert["category"], alert["title"], alert["ip_address"]
+
+
+def _active_observations():
+    newest = {}
+    for alert in get_security_alerts().to_dict("records"):
+        if alert["status"] != "Active":
+            continue
+        end = pd.to_datetime(alert["observed_end"], utc=True, errors="coerce")
+        if pd.notna(end):
+            key = _alert_key(alert)
+            newest[key] = max(end, newest.get(key, end))
+    return newest
+
+
+def _annotate_auth_scope(alert, start, end, uncertain_auth_count):
+    if alert["title"] not in DAILY_AUTH_TITLES:
+        return alert
+    description = alert["description"] + " Partial UTC-day observation; only events in the analysis window were analyzed."
+    evidence = {
+        **alert["evidence"],
+        "analysis_scope": "partial_utc_day",
+        "analysis_window_start_exclusive": start.isoformat(),
+        "analysis_window_end_inclusive": end.isoformat(),
+    }
+    if alert["title"] == AUTH_ANOMALY_TITLE:
+        evidence["comparison_incomplete"] = bool(uncertain_auth_count)
+        evidence["unusable_or_unclassifiable_comparison_records"] = uncertain_auth_count
+        if uncertain_auth_count:
+            description += (f" Provisional finding: {uncertain_auth_count} unusable or unclassifiable "
+                            "record(s) could change the statistical comparison.")
+    return {**alert, "description": description, "evidence": evidence}
+
+
+def _directly_updated(alert, new_by_source):
+    category, title, source = _alert_key(alert)
+    timestamps = new_by_source.get((category, source))
+    if timestamps is None:
+        return False
+    observed_start, observed_end = alert["observed_start"], alert["observed_end"]
+    if title == "Possible Brute-Force Attack":
+        return (timestamps.gt(observed_start - ROLLING_CONTEXT) & timestamps.le(observed_end)).any()
+    return timestamps.between(observed_start, observed_end).any()
+
+
+def _affected_alerts(logs, last_event_id, source_timezones):
+    new_logs = logs.loc[logs["id"].gt(last_event_id)]
+    if new_logs.empty:
+        return []
+    categories = new_logs["event_type"].map(EVENT_CATEGORIES)
+    new_by_source = {
+        key: group["timestamp_utc"] for key, group in new_logs.groupby([categories, "ip_address"])
+    }
+    alerts = generate_alerts(logs, source_timezones=source_timezones).to_dict("records")
+    affected = []
+    peer_candidates = []
+    new_auth_sources = set(new_logs.loc[categories.eq("Authentication"), "ip_address"])
+    for alert in alerts:
+        if _directly_updated(alert, new_by_source):
+            affected.append(alert)
+        elif (alert["title"] == AUTH_ANOMALY_TITLE
+              and new_auth_sources.difference({alert["ip_address"]})):
+            peer_candidates.append(alert)
+
+    if peer_candidates:
+        baseline = generate_alerts(logs.loc[logs["id"].le(last_event_id)], source_timezones=source_timezones)
+
+        def summary_key(alert):
+            return (*_alert_key(alert), alert["evidence"].get("date"))
+
+        previous_severity = {
+            summary_key(alert): SEVERITY_ORDER[alert["severity"]]
+            for alert in baseline.to_dict("records") if alert["title"] == AUTH_ANOMALY_TITLE
+        }
+        affected.extend(
+            alert for alert in peer_candidates
+            if SEVERITY_ORDER[alert["severity"]] > previous_severity.get(summary_key(alert), 0)
+        )
+    return affected
+
+
+def _prepare_batch(new_events, last_event_id, source_timezones):
+    newest_event_id = int(new_events["id"].max())
+    now = pd.Timestamp.now(tz="UTC")
+    new_logs, unusable, unsupported, uncertain_auth = _usable_logs(new_events)
+    missing_time = new_events["timestamp_utc"].isna()
+    missing_utc = int(missing_time.sum())
+    # Undated auth candidates cannot be placed in any one window, but could affect any comparison.
+    unplaced_auth_count = int((uncertain_auth & missing_time).sum())
+    future = new_logs["timestamp_utc"].gt(now)
+    if missing_utc:
+        logger.warning("Skipping %d event(s) without a normalized UTC timestamp through ID %d",
+                       missing_utc, newest_event_id)
+    if unusable.any():
+        logger.warning("%d new supported event(s) are unusable (invalid timestamp, source IP or auth fields)",
+                       unusable.sum())
+    if unsupported.any():
+        logger.warning("Ignoring %d event(s) with unsupported or unclassifiable event types through ID %d",
+                       unsupported.sum(), newest_event_id)
+    if future.any():
+        logger.warning("Rejecting %d future-dated event(s) as incident triggers through ID %d; "
+                       "the checkpoint will not replay them as new events. Check source clocks.",
+                       future.sum(), newest_event_id)
+    new_logs = new_logs.loc[~future]
+    alerts_by_key = {}
+    incomplete_context = False
+    for start, end in _observation_windows(new_logs["timestamp_utc"], now):
+        context = get_events_since(start, end)
+        logs, rejected, _, uncertain_context_auth = _usable_logs(context.loc[context["id"].le(newest_event_id)])
+        incomplete_context |= bool(rejected.any() or uncertain_context_auth.any())
+        uncertain_auth_count = unplaced_auth_count + int(uncertain_context_auth.sum())
+        for alert in _affected_alerts(logs, last_event_id, source_timezones):
+            key = _alert_key(alert)
+            previous = alerts_by_key.get(key)
+            if previous is None or alert["observed_end"] > previous["observed_end"]:
+                alerts_by_key[key] = _annotate_auth_scope(alert, start, end, uncertain_auth_count)
+
+    if unusable.any() or missing_utc or future.any() or incomplete_context:
+        logger.warning("Analysis through event ID %d used incomplete evidence; %d qualifying incident(s)",
+                       newest_event_id, len(alerts_by_key))
+    else:
+        logger.info("Analyzed %d new supported event(s) through ID %d; %d qualifying incident(s)",
+                    len(new_logs), newest_event_id, len(alerts_by_key))
+    return PendingBatch(newest_event_id, deque(alerts_by_key.values()))
+
+
+def run_analysis_worker(*, source_timezones: SourceTimezones | None = None):
+    logger.info("Security analysis worker started")
+    last_event_id = None
+    pending = None
+    try:
+        while True:
+            try:
+                if last_event_id is None:
+                    checkpoint = get_last_event_id()
+                    last_event_id = 0 if checkpoint is None else checkpoint
+                    if checkpoint is None:
+                        logger.info("No checkpoint found; processing previously collected events")
+                    else:
+                        logger.info("Resuming after event ID %d", last_event_id)
+
+                if pending is None:
+                    new_events = get_security_events_after_id(last_event_id)
+                    if not new_events.empty:
+                        pending = _prepare_batch(new_events, last_event_id, source_timezones)
+                if pending is not None:
+                    last_event_id = pending.save()
+                    pending = None
+
+                inactive_count = mark_stale_alerts_inactive(ALERT_INACTIVE_MINUTES)
+                if inactive_count:
+                    logger.info("Marked %d stale incident(s) inactive", inactive_count)
+            except Exception:
+                logger.exception("Worker cycle failed; retrying from the last committed checkpoint")
+            time.sleep(CHECK_INTERVAL)
+    except KeyboardInterrupt:
+        logger.info("Security analysis worker stopped")
+
 
 if __name__ == "__main__":
-
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     run_analysis_worker()
