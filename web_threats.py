@@ -1,5 +1,12 @@
-import json
+from ipaddress import ip_address as parse_ip_address
+from numbers import Real
+import posixpath
+import re
+from urllib.parse import unquote, urlsplit
+
 import pandas as pd
+
+from event_normalizer import SourceTimezones, normalize_events
 
 SENSITIVE_PATHS={
     "/admin",
@@ -11,152 +18,183 @@ SENSITIVE_PATHS={
     "/config",
     "/backup",
 }
+REQUIRED_FIELDS={"event_type", "timestamp", "ip_address"}
+RESULT_COLUMNS=[
+    "ip_address", "total_requests", "requests_with_status", "requests_with_path",
+    "failed_auth_requests", "not_found_requests", "unique_paths", "unique_404_paths",
+    "max_requests_1min", "max_failed_5min", "sensitive_paths", "sensitive_path_patterns",
+    "not_found_paths", "possible_auth_probe", "possible_path_probe", "possible_404_scan",
+    "high_request_rate",
+]
 
-def expand_event_data(logs: pd.DataFrame) -> pd.DataFrame:
-    expanded = logs.copy()
 
-    if("event_data" not in expanded.columns):
-        return expanded
+def _valid_ip(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(parse_ip_address(value.strip()))
+    except ValueError:
+        return None
 
-    def parse_data(value):
-        if not value:
-            return {}
-        if isinstance(value,dict):
-            return value
+
+def _http_status(value):
+    if isinstance(value, str):
+        value=value.strip()
+        if not re.fullmatch(r"[0-9]{3}", value):
+            return None
+        value=int(value)
+    if isinstance(value, Real) and 100<=value<=599 and value==int(value):
+        return int(value)
+    return None
+
+
+def _request_path(value):
+    if not isinstance(value, str):
+        return None
+    value=value.strip()
+    if value.lower().startswith(("http://", "https://")):
         try:
-            return json.loads(value)
+            url=urlsplit(value)
+        except ValueError:
+            return None
+        if not url.netloc:
+            return None
+        path=url.path or "/"
+    else:
+        path=value.split("#", 1)[0].split("?", 1)[0]
+    if not path.startswith("/"):
+        return None
 
-        except(json.JSONDecodeError, TypeError):
-            return {}
+    #remove query strings and normalize encoded path segments for matching
+    try:
+        decoded=unquote(path, errors="strict")
+    except UnicodeError:
+        return None
+    if any(ord(char)<32 or ord(char)==127 for char in decoded):
+        return None
+    return posixpath.normpath("/"+decoded.lstrip("/"))
 
-    event_details=(expanded["event_data"].apply(parse_data).apply(pd.Series))
 
-    #avoid duplicate cols
-
-    for column in event_details.columns:
-        if column not in expanded.columns:
-            expanded[column]=(event_details[column])
-
-    return expanded
-
-def clean_web_logs(logs:pd.DataFrame)->pd.DataFrame:
-    web_logs=logs.copy()
-
+def clean_web_logs(
+    logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
+)->pd.DataFrame:
+    #recover fields from SQLite JSON before checking what's missing
+    web_logs=normalize_events(logs, source_timezones=source_timezones, local_recording_fallback=True)
     if web_logs.empty:
         return web_logs
+    missing_fields=REQUIRED_FIELDS-set(web_logs.columns)
+    if missing_fields:
+        missing=", ".join(sorted(missing_fields))
+        raise ValueError(f"Missing required web event fields: {missing}")
 
-    if "event_type" in web_logs.columns:
+    web_logs=web_logs[web_logs["event_type"].eq("web_request")].copy()
+    original_count=len(web_logs)
 
-        web_logs=web_logs[web_logs["event_type"]=="web_request"].copy()
+    web_logs["ip_address"]=web_logs["ip_address"].map(_valid_ip)
 
-    if web_logs.empty:
-        return web_logs
+    web_logs=web_logs.dropna(
+        subset=["timestamp_utc", "ip_address"]
+    ).copy()
 
-    #recover from SQLite JSON
-
-    web_logs=expand_event_data(web_logs)
-
-    web_logs["timestamp"]=pd.to_datetime(web_logs["timestamp"], errors="coerce")
-
-    web_logs=web_logs.dropna(subset=["timestamp", "ip_address"])
-
-    if("status_code" in web_logs.columns):
-        web_logs["status_code"]=pd.to_numeric(
-            web_logs["status_code"], errors="coerce",
+    if original_count>0 and web_logs.empty:
+        raise ValueError(
+            "No web events contain valid normalized "
+            "timestamps and IP addresses."
         )
 
+    #older syslog web events stored the status under source_code
+    missing=pd.Series(None, index=web_logs.index, dtype=object)
+    primary=web_logs.get("status_code", missing).map(_http_status)
+    legacy=web_logs.get("source_code", missing).map(_http_status)
+    web_logs["http_status_code"]=pd.array(primary.where(primary.notna(), legacy), dtype="Int64")
+    web_logs["normalized_path"]=web_logs.get("path", missing).map(_request_path)
     return web_logs.reset_index(drop=True)
 
 
-def analyze_web_activity (logs:pd.DataFrame)->pd.DataFrame:
-    web_logs=clean_web_logs(logs)
+def _max_in_window(mask:pd.Series, timestamps:pd.Series, window:str)->int:
+    return int(pd.Series(mask.to_numpy(dtype=int), index=timestamps).rolling(window).sum().max())
 
+
+def analyze_web_activity(
+    logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
+)->pd.DataFrame:
+    web_logs=clean_web_logs(logs, source_timezones=source_timezones)
     if web_logs.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=RESULT_COLUMNS)
 
     results=[]
+    for ip_address, group in web_logs.groupby("ip_address"):
+        group=group.sort_values("timestamp_utc")
+        timestamps=group["timestamp_utc"]
+        status=group["http_status_code"]
+        paths=group["normalized_path"]
+        missing_status=status.isna()
+        auth_failures=status.isin([401, 403])
+        not_found=status.eq(404).fillna(False)
+        known_statuses=int(status.count())
+        known_paths=int(paths.count())
 
-    for ip_address, group in(web_logs.groupby("ip_address")):
-        group=group.sort_values("timestamp")
+        #rate checks still work when the request has no status or path
+        max_requests_1min=_max_in_window(pd.Series(1, index=group.index), timestamps, "1min")
+        max_failed_5min=_max_in_window(auth_failures, timestamps, "5min")
+        possible_auth_probe=None
+        if max_failed_5min>=5:
+            possible_auth_probe=True
+        elif known_statuses and _max_in_window(auth_failures | missing_status, timestamps, "5min")<5:
+            possible_auth_probe=False
 
-        total_requests=len(group)
-
-        failed_auth_requests=0
-        not_found_requests=0
-
-        if("status_code" in group.columns):
-            failed_auth_requests=int(
-                group["status_code"].isin(
-                    [401, 403]
-                ).sum()
-            )
-
-            not_found_requests=int((group["status_code"]==404).sum())
-
-        request_series=pd.Series(1,index=group["timestamp"], dtype=int)
-
-        requests_1min=(request_series.rolling("1min").sum())
-
-        max_requests_1min=(int(requests_1min.max()))
-
-
-        auth_failures=group[group["status_code"].isin([401,403])].copy()
-
-        if not auth_failures.empty:
-            auth_series=pd.Series(1, index=auth_failures["timestamp"],dtype=int)
-
-            failed_5min=(auth_series.rolling("5min").sum())
-
-            max_failed_5min=int(failed_5min.max())
-
-        else:
-            max_failed_5min=0
-
-
-        if "path" in group.columns:
-            unique_paths=int(group["path"].dropna().nunique())
-
-        else:
-            unique_paths=0
-
+        #match whole path segments, not lookalikes like /administrator
+        requested_paths=set(paths.dropna())
         sensitive_paths=[]
+        sensitive_patterns=set()
+        for path in sorted(requested_paths):
+            patterns={"/"+segment for segment in path.casefold().split("/")} & SENSITIVE_PATHS
+            if patterns:
+                sensitive_paths.append(path)
+                sensitive_patterns.update(patterns)
+        possible_path_probe=None
 
-        if "path" in group.columns:
-            requested_paths=(group["path"].dropna().astype(str).tolist())
+        if len(sensitive_patterns)>=2 and len(sensitive_paths)>=2:
+            possible_path_probe=True
 
-            for path in requested_paths:
+        elif known_paths==len(group):
+            possible_path_probe=False
 
-                clean_path=(path.split("?")[0].lower())
+        #only count distinct paths tied to observed 404 responses
+        not_found_requests=int(not_found.sum())
+        not_found_paths=sorted(set(paths[not_found].dropna()))
+        has_404_path_evidence=bool(known_statuses) and (not_found_requests==0 or bool(not_found_paths))
+        possible_404_scan=None
+        if len(not_found_paths)>=10:
+            possible_404_scan=True
+        else:
+            #unknown statuses or paths can only add candidates, not confirmed 404s
+            candidates=paths[not_found | missing_status]
+            max_404_paths=candidates.nunique()+int(candidates.isna().sum())
+            if has_404_path_evidence and max_404_paths<10:
+                possible_404_scan=False
 
-                if clean_path in SENSITIVE_PATHS:
-                    if(clean_path not in sensitive_paths):
-                        sensitive_paths.append(clean_path)
+        results.append({
+            "ip_address": ip_address,
+            "total_requests": len(group),
+            "requests_with_status": known_statuses,
+            "requests_with_path": known_paths,
+            "failed_auth_requests": int(auth_failures.sum()) if known_statuses else None,
+            "not_found_requests": not_found_requests if known_statuses else None,
+            "unique_paths": len(requested_paths) if known_paths else None,
+            "unique_404_paths": len(not_found_paths) if has_404_path_evidence else None,
+            "max_requests_1min": max_requests_1min,
+            "max_failed_5min": max_failed_5min if known_statuses else None,
+            "sensitive_paths": sensitive_paths if known_paths else None,
+            "sensitive_path_patterns": sorted(sensitive_patterns) if known_paths else None,
+            "not_found_paths": not_found_paths if has_404_path_evidence else None,
+            "possible_auth_probe": possible_auth_probe,
+            "possible_path_probe": possible_path_probe,
+            "possible_404_scan": possible_404_scan,
+            "high_request_rate": max_requests_1min>=60,
+        })
 
-            possible_auth_probe=(max_failed_5min>=5)
-
-            possible_path_probe=(len(sensitive_paths)>=2)
-
-            possible_404_scan=(not_found_requests>=10 and unique_paths>=10)
-
-            high_request_rate=(max_requests_1min>=60)
-
-
-            results.append(
-                {
-                    "ip_address": ip_address,
-                    "total_requests": total_requests,
-                    "failed_auth_requests": failed_auth_requests,
-                    "not_found_requests": not_found_requests,
-                    "unique_paths":unique_paths,
-                    "max_requests_1min": max_requests_1min,
-                    "max_failed_5min":max_failed_5min,
-                    "sensitive_paths":sensitive_paths,
-                    "possible_auth_probe":possible_auth_probe,
-                    "possible_404_scan":possible_404_scan,
-                    "high_request_rate": high_request_rate,
-
-                }
-            )
-
-    return pd.DataFrame(results)
-
+    summary=pd.DataFrame(results, columns=RESULT_COLUMNS)
+    for column in ("failed_auth_requests", "not_found_requests", "unique_paths", "unique_404_paths", "max_failed_5min"):
+        summary[column]=summary[column].astype("Int64")
+    return summary
