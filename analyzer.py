@@ -1,3 +1,6 @@
+from collections import Counter, deque
+from itertools import groupby
+
 import numpy as np
 import pandas as pd
 
@@ -36,11 +39,14 @@ def clean_logs(logs:pd.DataFrame)-> pd.DataFrame:
 
      validate_cols(clean)
 
-     clean["username"]=(clean["username"].astype(str).str.strip().str.lower())
-     clean["ip_address"]=(clean["ip_address"].astype(str).str.strip())
-     clean["status"]=(clean["status"].astype(str).str.strip().str.lower())
+     clean["username"]=(clean["username"].astype("string").str.strip().str.lower())
+     clean["ip_address"]=(clean["ip_address"].astype("string").str.strip())
+     clean["status"]=(clean["status"].astype("string").str.strip().str.lower())
      clean["timestamp"]=(clean["timestamp"].astype("string").str.strip())
-     clean["timestamp"]=pd.to_datetime(clean["timestamp"], errors="coerce") #invalid changed to NaT
+     # Normalize offsets to UTC, then match store_events' timezone-naive timestamps.
+     clean["timestamp"]=pd.to_datetime(
+          clean["timestamp"], format="mixed", errors="coerce", utc=True,
+     ).dt.tz_localize(None)
 
      clean=clean.replace("",pd.NA) #empty strings into missing vals
 
@@ -54,7 +60,46 @@ def clean_logs(logs:pd.DataFrame)-> pd.DataFrame:
 
      return clean
 
-#summarize IP login activity 
+def _daily_failure_bursts(failures: pd.DataFrame):
+     """Yield daily burst stats for one IP, using each window's end date."""
+     window=deque()
+     user_counts=Counter()
+     current_date=None
+     max_failed=0
+     brute_force=False
+     five_minutes=pd.Timedelta(minutes=5)
+     events=failures[["timestamp", "username"]].itertuples(index=False, name=None)
+
+     # Evaluate after all failures at a timestamp so ties are order-independent.
+     for timestamp, batch in groupby(events, key=lambda event: event[0]):
+          date=timestamp.date()
+          if date!=current_date:
+               if current_date is not None:
+                    yield current_date, max_failed, brute_force
+               current_date=date
+               max_failed=0
+               brute_force=False
+               # Keep the active window so failures just before midnight still count.
+
+          cutoff=timestamp-five_minutes
+          while window and window[0][0]<=cutoff:
+               _, username=window.popleft()
+               user_counts[username]-=1
+               if user_counts[username]==0:
+                    del user_counts[username]
+
+          for event in batch:
+               window.append(event)
+               user_counts[event[1]]+=1
+
+          max_failed=max(max_failed, len(window))
+          if len(window)>=5 and len(user_counts)<=2:
+               brute_force=True
+
+     if current_date is not None:
+          yield current_date, max_failed, brute_force
+
+#summarize IP login activity
 def ip_activity(logs:pd.DataFrame)->pd.DataFrame:
 
      analysis=logs.copy()
@@ -62,6 +107,7 @@ def ip_activity(logs:pd.DataFrame)->pd.DataFrame:
      analysis["failed"]=(
           analysis["status"]=="failed"
      ).astype(int)
+     analysis["failed_username"]=analysis["username"].where(analysis["failed"].eq(1))
 
      #mark login attempts during sus times
      analysis["date"]=analysis["timestamp"].dt.date
@@ -69,66 +115,37 @@ def ip_activity(logs:pd.DataFrame)->pd.DataFrame:
      analysis["off_hours"]=(((analysis["hour"]<6)|(analysis["hour"]>=22)).astype(int))
 
 
-     #detects amount of failures from an IP
-     analysis=analysis.sort_values("timestamp")
-
-     #failed attempts
-     logs_failed=analysis[analysis["status"]=="failed"].copy()
-
-     if not logs_failed.empty:
-          logs_failed=logs_failed.sort_values(
-               [
-                    "ip_address",
-                    "timestamp",
-               ]
-          )
-
-          failed_rolling=(
-               logs_failed
-               .set_index("timestamp")
-               .groupby("ip_address")["failed"]
-               .rolling("5min")
-               .sum()
-               .reset_index(level=0,drop=True)
-          )
-
-          logs_failed["failed_5min"]=(failed_rolling.to_numpy())
-          failure_sum=(
-               logs_failed.groupby("ip_address")["failed_5min"].max().reset_index()
-          )
-          failure_sum=failure_sum.rename(
-               columns={"failed_5min" : "max_failed_5min"}
-          )
-     else:
-          failure_sum=pd.DataFrame(
-               columns=["ip_address", "max_failed_5min",
-               ]
-          )
+     keys=["ip_address", "date"]
+     logs_failed=analysis[analysis["failed"]==1].sort_values("timestamp")
+     failure_stats=[
+          (ip_address, date, max_failed, brute_force)
+          for ip_address, failures in logs_failed.groupby("ip_address")
+          for date, max_failed, brute_force in _daily_failure_bursts(failures)
+     ]
 
      ip_sum= (
-          analysis.groupby(["ip_address","date"],as_index=False).agg(
+          analysis.groupby(keys,as_index=False).agg(
                total_attempts=("status", "size"),
                failed_attempts=("failed", "sum"),
                unique_users=("username","nunique"),
+               unique_failed_users=("failed_username", "nunique"),
                off_hour_attempts=("off_hours", "sum"),
           )
      )
-     #attempt info
-     ip_sum=ip_sum.merge(
-          failure_sum,
-          on="ip_address",
-          how="left",
+     failure_sum=pd.DataFrame(
+          failure_stats,
+          columns=keys+["max_failed_5min", "brute_force"],
      )
-     ip_sum["max_failed_5min"]=(ip_sum["max_failed_5min"].fillna(0))
+     ip_sum=ip_sum.merge(failure_sum, on=keys, how="left")
+     ip_sum["max_failed_5min"]=ip_sum["max_failed_5min"].astype("Int64").fillna(0).astype(int)
 
+     ip_sum["successful_attempts"]=ip_sum["total_attempts"]-ip_sum["failed_attempts"]
      ip_sum["failure_rate"]=(
           ip_sum["failed_attempts"]/ip_sum["total_attempts"]*100
      ).round(1)
 
-     #brute-force detection
-     ip_sum["brute_force_potential"]=((ip_sum["max_failed_5min"]>=5)&(ip_sum["unique_users"]<=2))
-     #password spaying detection
-     ip_sum["password_spray_potential"]=((ip_sum["failed_attempts"]>=5)&(ip_sum["unique_users"]>=5))
+     ip_sum["brute_force_potential"]=ip_sum.pop("brute_force").eq(True)
+     ip_sum["password_spray_potential"]=ip_sum["unique_failed_users"].ge(5)
 
      return ip_sum
 
@@ -158,28 +175,26 @@ def anom_score(ip_sum: pd.DataFrame)-> pd.DataFrame:
 
      #total score
      score["anomaly_score"]=(
-          fails_score+(sus_users*0.75)+fast_score+(sus_hour_score*0.50).round(2)
+          fails_score+(sus_users*0.75)+fast_score+(sus_hour_score*0.50)
      )
 
      score.loc[score["brute_force_potential"], "anomaly_score"]+=1.0
 
      score.loc[score["password_spray_potential"], "anomaly_score"]+=1.0
 
-     score["suspicious"]=(score["anomaly_score"]>=1.5)
-
+     # The alert engine treats either authentication rule as High severity.
+     rule_detected=score["brute_force_potential"] | score["password_spray_potential"]
      conditions=[
-          score["anomaly_score"]>=3.0,
+          rule_detected | (score["anomaly_score"]>=3.0),
           score["anomaly_score"]>=1.5,
      ]
      lvls=[
           "High",
           "Medium",
      ]
-     score["risk_level"]=np.select(
-          conditions,
-          lvls,
-          default="Low",
-     )
+     risk_level=np.select(conditions, lvls, default="Low")
+     score["suspicious"]=risk_level!="Low"
+     score["risk_level"]=risk_level
 
      #most sus goes first
      return score.sort_values(
