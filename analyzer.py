@@ -88,37 +88,47 @@ def clean_logs(logs:pd.DataFrame, *, source_timezones=None)->pd.DataFrame:
      return clean.reset_index(drop=True)
 
 
+def device_scope_key(record):
+     meta=normalize_source_metadata(record)
+     source_type=meta["source_type"]
+     source_id=None if meta["source_id"] is None else str(meta["source_id"])
+     host_id=meta["host_id"]
+     hostname=meta["hostname"]
+
+     #remote deployments require a source ID
+     if source_type in ("elasticsearch", "wazuh") and source_id is None:
+          return None
+
+     #use host ID before hostname
+     if host_id is not None:
+          return source_type, source_id, "id", str(host_id)
+     if hostname is not None:
+          return source_type, source_id, "hostname", hostname.lower()
+
+     #allow old local logs
+     if source_type in (None, "local") and source_id is None:
+          return source_type, source_id, "legacy", None
+     return None
+
+
 def device_partitions(events:pd.DataFrame):
+     """Yield (scope metadata, rows) without combining different devices."""
      groups={}
      skipped=0
 
      for position, row in enumerate(events.to_dict("records")):
+          key=device_scope_key(row)
+          if key is None:
+               skipped+=1
+               continue
+
           meta=normalize_source_metadata(row)
-          source_type=meta["source_type"]
-          source_id=None if meta["source_id"] is None else str(meta["source_id"])
-          host_id=None if meta["host_id"] is None else str(meta["host_id"])
-          hostname=meta["hostname"]
-
-          if source_type in ("elasticsearch", "wazuh") and source_id is None:
-               skipped+=1
-               continue
-
-          if host_id is not None:
-               host_key=("id", host_id)
-          elif hostname is not None:
-               host_key=("hostname", hostname.lower())
-          elif source_type in (None, "local") and source_id is None:
-               host_key=("legacy", None)
-          else:
-               skipped+=1
-               continue
-
-          key=(source_type, source_id, *host_key)
+          source_type, source_id, identity_type, identity=key
           scope={
                "source_type": source_type,
                "source_id": source_id,
-               "host_id": host_id,
-               "hostname": hostname if host_id is not None or hostname is None else hostname.lower(),
+               "host_id": identity if identity_type=="id" else None,
+               "hostname": identity if identity_type=="hostname" else meta["hostname"],
                "collector_host": meta["collector_host"],
           }
 

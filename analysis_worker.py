@@ -7,8 +7,8 @@ from ipaddress import ip_address
 import pandas as pd
 
 from alert_engine import AUTH_EVENT_TYPES, generate_alerts
-from analyzer import device_partitions
-from event_normalizer import SourceTimezones, normalize_events, normalize_source_metadata
+from analyzer import device_partitions, device_scope_key
+from event_normalizer import SourceTimezones, normalize_events
 from store_events import (
     get_events_since,
     get_last_event_id,
@@ -74,26 +74,7 @@ def _canonical_ip(value):
 
 
 def _scope_key(record):
-    meta = normalize_source_metadata(record)
-    source_type = meta["source_type"]
-    source_id = meta["source_id"]
-    host_id = meta["host_id"]
-    hostname = meta["hostname"]
-    source_id = str(source_id) if source_id is not None else None
-
-    if source_type in ("elasticsearch", "wazuh") and source_id is None:
-        return None
-
-    #use host ID before hostname
-    if host_id is not None:
-        return source_type, source_id, "id", str(host_id)
-    if hostname is not None:
-        return source_type, source_id, "hostname", hostname.lower()
-
-    #allow old local logs
-    if source_type in (None, "local") and source_id is None:
-        return source_type, source_id, "legacy", None
-    return None
+    return device_scope_key(record)
 
 
 def _usable_logs(events):

@@ -5,9 +5,10 @@ import pandas as pd
 from alert_engine import AUTH_EVENT_TYPES, NoUsableAuthRecords, analyze_auth_activity
 from analyzer import (
     AUTH_ANOMALY_WEIGHTS, BRUTE_FORCE_FAILURE_THRESHOLD, BRUTE_FORCE_MAX_ACCOUNTS,
-    MEDIUM_ANOMALY_THRESHOLD, PASSWORD_SPRAY_ACCOUNT_THRESHOLD, auth_anomaly_decision,
+    MEDIUM_ANOMALY_THRESHOLD, PASSWORD_SPRAY_ACCOUNT_THRESHOLD,
+    SCOPE_COLUMNS, auth_anomaly_decision, device_scope_key,
 )
-from event_normalizer import SourceTimezones, normalize_events
+from event_normalizer import SourceTimezones, normalize_events, normalize_source_metadata
 from firewall_analysis import PORT_SCAN_THRESHOLD, REPEATED_BLOCKS_THRESHOLD, analyze_firewall_activity
 from store_events import get_events_since, get_incident_evidence, json_safe_evidence, save_incident_verification
 from web_threats import (
@@ -112,9 +113,19 @@ def _describe_metrics(row, field):
     return f"Observed {metric(key)} {units}; trigger: ≥{threshold}.{coverage}"
 
 
-def _analyze_window(events, category, source_ip, source_timezones):
-    # Recover legacy payload fields, but only the database's UTC column may supply the instant.
+def _device_scope_key(record):
+    return device_scope_key(record)
+
+
+def _analyze_window(events, category, source_ip, source_timezones, incident_scope):
+    #only trust stored UTC times
     logs = normalize_events(events, trust_timestamp_utc=True)
+    same_device = pd.Series(
+        [_device_scope_key(row) == incident_scope for row in logs.to_dict("records")],
+        index=logs.index,
+        dtype=bool,
+    )
+    logs = logs.loc[same_device].copy()
     for column in ("event_type", "ip_address"):
         if column not in logs:
             logs[column] = None
@@ -125,8 +136,7 @@ def _analyze_window(events, category, source_ip, source_timezones):
     potential_target = ips.eq(source_ip) | ips.isna()
     is_auth = category == "Authentication"
 
-    # Auth scoring uses all IPs; other analyzers only need the target. Count potentially
-    # relevant rows so discarded timestamps, identities, and auth fields remain visible.
+    #auth uses all IPs on this device; other rules use the target IP
     possible = known_category | event_types.eq("")
     candidates = possible if is_auth else possible & potential_target
     eligible = candidates & known_category & ips.notna() & logs["timestamp_utc"].notna()
@@ -140,12 +150,14 @@ def _analyze_window(events, category, source_ip, source_timezones):
                 if column not in logs:
                     logs[column] = None
             try:
-                summaries = analyze_auth_activity(logs, source_timezones=source_timezones)
+                summaries = analyze_auth_activity(
+                    logs, source_timezones=source_timezones, trust_timestamp_utc=True,
+                )
             except NoUsableAuthRecords:
                 pass
         else:
             analyzer = analyze_firewall_activity if category == "Firewall" else analyze_web_activity
-            summaries = analyzer(logs, source_timezones=source_timezones)
+            summaries = analyzer(logs, source_timezones=source_timezones, trust_timestamp_utc=True)
 
     total_field = {"Authentication": "total_attempts", "Firewall": "total_blocks", "Web": "total_requests"}[category]
     matching = summaries
@@ -158,7 +170,7 @@ def _analyze_window(events, category, source_ip, source_timezones):
         if is_auth:
             comparison_count = int(summaries[total_field].sum())
             peer_sources = summary_ips[summary_ips.ne(source_ip)].nunique()
-            # Check the exact features and IP/date population used by the scoring model.
+            #check if the scored features vary
             feature_values = summaries.reindex(columns=list(AUTH_ANOMALY_WEIGHTS))
             comparison_has_variation = bool(feature_values.nunique().gt(1).any())
     return (
@@ -171,15 +183,15 @@ def _analyze_window(events, category, source_ip, source_timezones):
 
 def _evaluate_window(rows, field, peer_sources, comparison_has_variation, rejected_target, rejected_comparison):
     if not rows:
-        return "Insufficient Evidence", "missing_evidence", "No usable summaries matched this IP and category."
+        return ("Insufficient Evidence", "missing_evidence",
+                "No usable summaries matched this device, source, IP and category.")
 
     decisions = [_summary_decision(row, field) for row in rows]
     is_anomaly = field == "statistical_anomaly_score"
     if is_anomaly and not peer_sources:
         return ("Insufficient Evidence", "insufficient_comparison_data",
                 "Authentication anomaly scoring needs usable observations from at least one other source IP.")
-    # Discarded rows can shift the baseline or introduce a third account into a brute-force burst.
-    # For the other rules, missing rows cannot undo a witnessed trigger, but can hide one.
+    #discarded rows can change the rule outcome
     if ((is_anomaly and rejected_comparison)
             or (rejected_target and (field == "brute_force_potential" or True not in decisions))):
         return ("Insufficient Evidence", "rejected_records",
@@ -197,12 +209,14 @@ def _evaluate_window(rows, field, peer_sources, comparison_has_variation, reject
 
 
 def verify_incident(incident: dict, minutes: int = 10, *, source_timezones: SourceTimezones | None = None):
-    """Verify a stored incident in a UTC lookback window. Database errors propagate to the caller."""
+    """Verify an incident in a device-specific UTC window."""
     duration = pd.Timedelta(minutes=minutes)
     if pd.isna(duration) or duration <= pd.Timedelta(0):
         raise ValueError("Minutes must be positive.")
     alert_id, title, category = int(incident["id"]), incident["title"], incident["category"]
     source_ip = _normalize_ip(incident.get("ip_address"))
+    incident_scope = _device_scope_key(incident)
+    metadata = normalize_source_metadata(incident)
     checked_at = pd.Timestamp.now(tz="UTC")
     window_start = checked_at - duration
     previous_evidence = get_incident_evidence(alert_id)
@@ -214,6 +228,9 @@ def verify_incident(incident: dict, minutes: int = 10, *, source_timezones: Sour
         reason_code, explanation = "unsupported_rule", "The incident title is not supported for this category."
     elif source_ip is None:
         reason_code, explanation = "invalid_ip", "This incident has no valid source IP to verify."
+    elif incident_scope is None:
+        reason_code = "invalid_device_identity"
+        explanation = "This incident has no usable device and source identity."
     else:
         events = get_events_since(window_start, checked_at)
         if events.empty:
@@ -222,7 +239,9 @@ def verify_incident(incident: dict, minutes: int = 10, *, source_timezones: Sour
             field = rule[1]
             try:
                 (current_evidence, events_checked, comparison_count, peer_sources, comparison_has_variation,
-                 rejected_target, rejected_comparison) = _analyze_window(events, category, source_ip, source_timezones)
+                 rejected_target, rejected_comparison) = _analyze_window(
+                    events, category, source_ip, source_timezones, incident_scope,
+                )
                 result, reason_code, explanation = _evaluate_window(
                     current_evidence, field, peer_sources, comparison_has_variation, rejected_target, rejected_comparison,
                 )
@@ -237,10 +256,18 @@ def verify_incident(incident: dict, minutes: int = 10, *, source_timezones: Sour
     if rule in (("Authentication", "password_spray_potential"), ("Authentication", "statistical_anomaly_score")):
         explanation += (" This rule uses UTC-day summaries, but verification includes only events inside "
                         "the observation window. A negative result here does not rule out the original daily finding.")
+    if incident_scope is not None and incident_scope[2] == "legacy":
+        explanation += (" Verification is limited to the legacy single-device stream; "
+                        "physical device identity is unconfirmed.")
+
+    #stored events don't prove full coverage
+    explanation += (" Only stored events with normalized timestamps and matching "
+                    "device identity were evaluated; source coverage is not independently confirmed.")
     details = (f"{explanation} Reason: {reason_code}. "
                f"Observation window ({duration.total_seconds() / 60:g} minutes): "
                f"{window_start.isoformat()} to {checked_at.isoformat()}. "
-               f"Usable events for this IP: {events_checked}; potentially related discarded events: {rejected_target}.")
+               f"Usable events for this device and IP: {events_checked}; "
+               f"potentially related discarded events: {rejected_target}.")
     if isinstance(category, str) and category == "Authentication":
         details += (f" Authentication comparison population: {comparison_count} usable events (including this IP), "
                     f"{peer_sources} other source IPs, {rejected_comparison} potentially relevant discarded events.")
@@ -252,6 +279,7 @@ def verify_incident(incident: dict, minutes: int = 10, *, source_timezones: Sour
         "incident": title,
         "category": category,
         "ip_address": source_ip,
+        **{field: metadata[field] for field in SCOPE_COLUMNS},
         "result": result,
         "reason_code": reason_code,
         "details": details,
