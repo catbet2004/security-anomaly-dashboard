@@ -1,16 +1,13 @@
 from collections import Counter
-from collections.abc import Mapping
-from datetime import date
 from ipaddress import ip_address as parse_ip_address
 from numbers import Real
 import re
-import warnings
 
-from dateutil.tz import tzlocal
 import numpy as np
 import pandas as pd
 
-from event_normalizer import normalize_events
+from analyzer import SCOPE_COLUMNS, device_partitions
+from event_normalizer import SourceTimezones, normalize_events
 
 SENSITIVE_PORTS={
     21: "FTP",
@@ -22,12 +19,13 @@ SENSITIVE_PORTS={
 }
 
 REQUIRED_FIELDS={"event_type", "timestamp", "ip_address"}
-LOCAL_RECORDING_SOURCES={"local"}
 PORT_SCAN_THRESHOLD=10
+REPEATED_BLOCKS_THRESHOLD=10
 RESULT_COLUMNS=[
     "ip_address", "total_blocks", "blocks_with_port", "port_coverage", "unique_ports", "max_blocks_5min",
     "max_unique_ports_5min", "possible_port_scan", "repeated_blocks", "targeted_ports",
-    "targeted_ports_5min", "sensitive_ports", "sensitive_services",
+    "targeted_ports_5min", "sensitive_ports", "sensitive_services", "observed_start", "observed_end",
+    *SCOPE_COLUMNS,
 ]
 
 
@@ -56,30 +54,20 @@ def _valid_port(value):
     return None
 
 
-def _legacy_local_timestamp(value, local_zone):
-    #old collector timestamps were recorded in local time w/o an offset
-    if not isinstance(value, (str, date, np.datetime64)):
-        return pd.NaT
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", FutureWarning)
-            warnings.simplefilter("error", UserWarning)
-            timestamp=pd.Timestamp(value)
-        if pd.isna(timestamp) or timestamp.tzinfo is not None:
-            return pd.NaT
-        timestamp=timestamp.tz_localize(local_zone, ambiguous="NaT", nonexistent="NaT")
-        if pd.isna(timestamp):
-            return pd.NaT
-        return timestamp.tz_convert("UTC").as_unit("ns")
-    except (ValueError, TypeError, OverflowError, FutureWarning, UserWarning):
-        return pd.NaT
-
-
 def clean_firewall_logs(
-    logs:pd.DataFrame, *, source_timezones:Mapping[str, str] | None=None,
+    logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
+    trust_timestamp_utc:bool | None=None,
 )->pd.DataFrame:
+    if trust_timestamp_utc is None:
+        trust_timestamp_utc="timestamp_utc" in logs.columns
+
     #recover fields stored in SQLite JSON before checking what's missing
-    firewall_logs=normalize_events(logs, source_timezones=source_timezones)
+    firewall_logs=normalize_events(
+        logs,
+        source_timezones=source_timezones,
+        local_recording_fallback=True,
+        trust_timestamp_utc=trust_timestamp_utc,
+    )
     if firewall_logs.empty:
         return firewall_logs
     missing_fields=REQUIRED_FIELDS-set(firewall_logs.columns)
@@ -89,20 +77,7 @@ def clean_firewall_logs(
 
     firewall_logs=firewall_logs[firewall_logs["event_type"].eq("firewall_block")].copy()
     firewall_logs["ip_address"]=firewall_logs["ip_address"].map(_valid_ip)
-    firewall_logs=firewall_logs.dropna(subset=["ip_address"])
-
-    #only use the host timezone for known recorders that use the local clock
-    if source_timezones is None and "log_source" in firewall_logs.columns:
-        local_source=firewall_logs["log_source"].isin(LOCAL_RECORDING_SOURCES)
-        missing_time=firewall_logs["timestamp_utc"].isna() & local_source
-        local_zone=tzlocal()
-        fallback=[
-            _legacy_local_timestamp(value, local_zone)
-            for value in firewall_logs.loc[missing_time, "timestamp"]
-        ]
-        firewall_logs.loc[missing_time, "timestamp_utc"]=pd.array(fallback, dtype="datetime64[ns, UTC]")
-
-    firewall_logs=firewall_logs.dropna(subset=["timestamp_utc"]).copy()
+    firewall_logs=firewall_logs.dropna(subset=["ip_address", "timestamp_utc"]).copy()
 
     #bad or missing ports don't erase the firewall block itself
     ports=firewall_logs.get("destination_port", pd.Series(None, index=firewall_logs.index, dtype=object))
@@ -152,44 +127,53 @@ def _five_minute_peaks(group:pd.DataFrame)->tuple[int, list[int], int]:
 
 
 def analyze_firewall_activity(
-    logs:pd.DataFrame, *, source_timezones:Mapping[str, str] | None=None,
+    logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
+    trust_timestamp_utc:bool | None=None,
 )->pd.DataFrame:
-    firewall_logs=clean_firewall_logs(logs, source_timezones=source_timezones)
+    firewall_logs=clean_firewall_logs(
+        logs,
+        source_timezones=source_timezones,
+        trust_timestamp_utc=trust_timestamp_utc,
+    )
     if firewall_logs.empty:
         return pd.DataFrame(columns=RESULT_COLUMNS)
 
     results=[]
-    for ip_address, group in firewall_logs.groupby("ip_address"):
-        group=group.sort_values("timestamp_utc", kind="stable")
-        known_ports=group["destination_port"].dropna()
-        targeted_ports=sorted(known_ports.unique().tolist())
-        max_blocks_5min, targeted_ports_5min, max_possible_ports=_five_minute_peaks(group)
-        sensitive_ports=[port for port in targeted_ports if port in SENSITIVE_PORTS]
-        has_port_evidence=bool(targeted_ports)
+    for scope, device_logs in device_partitions(firewall_logs):
+        for ip_address, group in device_logs.groupby("ip_address"):
+            group=group.sort_values("timestamp_utc", kind="stable")
+            known_ports=group["destination_port"].dropna()
+            targeted_ports=sorted(known_ports.unique().tolist())
+            max_blocks_5min, targeted_ports_5min, max_possible_ports=_five_minute_peaks(group)
+            sensitive_ports=[port for port in targeted_ports if port in SENSITIVE_PORTS]
+            has_port_evidence=bool(targeted_ports)
 
-        #leave the scan result unknown if missing ports could change it
-        possible_port_scan=None
-        if len(targeted_ports_5min)>=PORT_SCAN_THRESHOLD:
-            possible_port_scan=True
-        elif has_port_evidence and max_possible_ports<PORT_SCAN_THRESHOLD:
-            possible_port_scan=False
+            #leave the scan result unknown if missing ports could change it
+            possible_port_scan=None
+            if len(targeted_ports_5min)>=PORT_SCAN_THRESHOLD:
+                possible_port_scan=True
+            elif has_port_evidence and max_possible_ports<PORT_SCAN_THRESHOLD:
+                possible_port_scan=False
 
-        #None means no port evidence, [] means ports were seen but none were sensitive
-        results.append({
-            "ip_address": ip_address,
-            "total_blocks": len(group),
-            "blocks_with_port": len(known_ports),
-            "port_coverage": len(known_ports)/len(group),
-            "unique_ports": len(targeted_ports) if has_port_evidence else None,
-            "max_blocks_5min": max_blocks_5min,
-            "max_unique_ports_5min": len(targeted_ports_5min) if has_port_evidence else None,
-            "possible_port_scan": possible_port_scan,
-            "repeated_blocks": max_blocks_5min>=10,
-            "targeted_ports": targeted_ports if has_port_evidence else None,
-            "targeted_ports_5min": targeted_ports_5min if has_port_evidence else None,
-            "sensitive_ports": sensitive_ports if has_port_evidence else None,
-            "sensitive_services": [SENSITIVE_PORTS[port] for port in sensitive_ports] if has_port_evidence else None,
-        })
+            #None means no port evidence, [] means ports were seen but none were sensitive
+            results.append({
+                **scope,
+                "ip_address": ip_address,
+                "observed_start": group["timestamp_utc"].iloc[0],
+                "observed_end": group["timestamp_utc"].iloc[-1],
+                "total_blocks": len(group),
+                "blocks_with_port": len(known_ports),
+                "port_coverage": len(known_ports)/len(group),
+                "unique_ports": len(targeted_ports) if has_port_evidence else None,
+                "max_blocks_5min": max_blocks_5min,
+                "max_unique_ports_5min": len(targeted_ports_5min) if has_port_evidence else None,
+                "possible_port_scan": possible_port_scan,
+                "repeated_blocks": max_blocks_5min>=REPEATED_BLOCKS_THRESHOLD,
+                "targeted_ports": targeted_ports if has_port_evidence else None,
+                "targeted_ports_5min": targeted_ports_5min if has_port_evidence else None,
+                "sensitive_ports": sensitive_ports if has_port_evidence else None,
+                "sensitive_services": [SENSITIVE_PORTS[port] for port in sensitive_ports] if has_port_evidence else None,
+            })
 
     summary=pd.DataFrame(results, columns=RESULT_COLUMNS)
     for column in ("unique_ports", "max_unique_ports_5min"):
