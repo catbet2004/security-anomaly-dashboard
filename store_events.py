@@ -3,15 +3,35 @@ import math
 import sqlite3
 from collections.abc import Mapping
 from datetime import date
+from numbers import Integral
 from pathlib import Path
-
 from dateutil.tz import tzlocal
 import numpy as np
 import pandas as pd
-
-from event_normalizer import SourceTimezones, normalize_event, parse_event_data
+from event_normalizer import NORMALIZED_METADATA_FIELDS, SourceTimezones, normalize_event, normalize_source_metadata, parse_event_data
 
 DATABASE_PATH=(Path(__file__).resolve().parent / "security_events.db" )
+_EVENT_METADATA_COLUMNS=tuple(field for field in NORMALIZED_METADATA_FIELDS if field!="raw_message")
+_EVENT_IDENTITY_COLUMNS={"host_id", "source_id", "external_event_id"}
+_ALERT_METADATA_COLUMNS=("host_id", "hostname", "source_id", "source_type", "collector_host")
+_LEGACY_EVENT_COLUMNS=("username", "ip_address", "status", "event_type", "source_ip", "log_source", "raw_message")
+_EVENT_DATE_COLUMNS={field: {"format": "ISO8601", "utc": True} for field in ("timestamp_utc", "ingested_at")}
+
+
+def _identity_text(value):
+    if isinstance(value, str) and value.strip():
+        return value
+    if isinstance(value, Integral) and not isinstance(value, (bool, np.bool_)):
+        return str(int(value))
+    return None
+
+
+def _add_text_columns(connection, table, fields):
+    existing={row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+    added=tuple(field for field in fields if field not in existing)
+    for field in added:
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
+    return added
 
 def get_connection():
     connection=sqlite3.connect(
@@ -91,9 +111,7 @@ def migrate_alert_table(connection):
             ADD COLUMN inactive_at TEXT
             """
         )
-    for column in ("observed_start", "observed_end", "evidence"):
-        if column not in columns:
-            connection.execute(f"ALTER TABLE security_alerts ADD COLUMN {column} TEXT")
+    _add_text_columns(connection, "security_alerts", ("observed_start", "observed_end", "evidence", *_ALERT_METADATA_COLUMNS))
     connection.execute(
         """
         UPDATE security_alerts
@@ -115,7 +133,6 @@ def migrate_alert_table(connection):
         
 
 def _utc_text(timestamp):
-    # Fixed width keeps SQLite text comparisons exact at subsecond boundaries.
     return timestamp.isoformat(timespec="nanoseconds") if pd.notna(timestamp) else None
 
 
@@ -123,17 +140,18 @@ def _as_utc(value):
     return normalize_event({"timestamp": value}, unlabelled_timezone=tzlocal())["timestamp_utc"]
 
 
-def _event_times(event, source_timezones):
+def _normalize_stored_event(event, source_timezones):
     local_zone=tzlocal()
     if source_timezones is None:
-        # Both collectors write host-local timestamps; legacy rows may lack a source label.
         source_timezones={"local": local_zone, "remote_syslog": local_zone}
         unlabelled_timezone=local_zone
     else:
         unlabelled_timezone=None
-    normalized=normalize_event(
-        event, source_timezones=source_timezones, unlabelled_timezone=unlabelled_timezone,
-    )
+    return normalize_event(event, source_timezones=source_timezones, unlabelled_timezone=unlabelled_timezone)
+
+
+def _event_times(event, source_timezones):
+    normalized=_normalize_stored_event(event, source_timezones)
     return normalized.get("timestamp"), normalized["timestamp_utc"]
 
 
@@ -148,6 +166,55 @@ def _migrate_event_timestamps(connection):
              for event_id, timestamp, source in rows),
         )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_security_events_utc ON security_events(timestamp_utc)")
+
+
+def _metadata_sql_value(field, value):
+    if field in _EVENT_IDENTITY_COLUMNS:
+        return _identity_text(value)
+    if field=="ingested_at":
+        return _utc_text(value)
+    value=json_safe_evidence(value)
+    return str(value) if value is not None else None
+
+
+def _migrate_event_metadata(connection):
+    added=_add_text_columns(connection, "security_events", _EVENT_METADATA_COLUMNS)
+    descriptive=tuple(field for field in added if field not in _EVENT_IDENTITY_COLUMNS)
+    if descriptive:
+        columns=("id", "timestamp", "log_source", "event_data", *_EVENT_METADATA_COLUMNS)
+        rows=connection.execute(f"SELECT {', '.join(columns)} FROM security_events")
+        setters=", ".join(f"{field}=?" for field in descriptive)
+        while batch:=rows.fetchmany(500):
+            updates=[]
+            for row in batch:
+                record=dict(zip(columns, row))
+                normalized=normalize_event(record, trust_timestamp_utc=True)
+                values=tuple(_metadata_sql_value(field, normalized[field]) for field in descriptive)
+                if any(value is not None for value in values):
+                    updates.append((*values, record["id"]))
+            connection.executemany(f"UPDATE security_events SET {setters} WHERE id=?", updates)
+   
+    connection.execute("DROP INDEX IF EXISTS idx_security_events_external_identity")
+    identity_index="""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_external_event_identity
+        ON security_events(source_type, source_id, external_event_id)
+        WHERE source_type IS NOT NULL AND source_id IS NOT NULL AND external_event_id IS NOT NULL
+    """
+    existing=connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_external_event_identity'"
+    ).fetchone()
+    if existing:
+       
+        def canonical(sql):
+            return "".join((sql or "").casefold().split()).rstrip(";").replace("ifnotexists", "")
+
+        if canonical(existing[0]) != canonical(identity_index):
+            connection.execute("DROP INDEX idx_external_event_identity")
+    connection.execute(identity_index)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS idx_security_events_host_utc
+        ON security_events(host_id, timestamp_utc, id)
+    """)
 
 
 def initialize_database():
@@ -172,6 +239,7 @@ def initialize_database():
         )
 
         _migrate_event_timestamps(connection)
+        _migrate_event_metadata(connection)
 
         connection.execute(
             """
@@ -233,6 +301,11 @@ def initialize_database():
             )
             """
         )
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_security_alerts_device_lookup
+            ON security_alerts(host_id, source_id, category, title, ip_address, status)
+        """)
 
         connection.execute(
             """
@@ -298,60 +371,56 @@ def initialize_database():
         )
 
 def save_security_event(event:dict, *, source_timezones:SourceTimezones | None=None):
+   
+    normalized=_normalize_stored_event(event, source_timezones)
+    source_type=normalized["source_type"]
+    source_id=_identity_text(normalized["source_id"])
+    external_event_id=_identity_text(normalized["external_event_id"])
+    if external_event_id is not None and (source_type is None or source_id is None):
+        raise ValueError("External event IDs require source_type and source_id.")
+    if source_type=="elasticsearch" and (source_id is None or external_event_id is None):
+        raise ValueError("Elasticsearch events require source_id and external_event_id.")
     initialize_database()
-    timestamp, timestamp_utc=_event_times(event, source_timezones)
-    if "timestamp" not in event and timestamp is None:
-        timestamp=timestamp_utc=pd.Timestamp.now(tz="UTC")
+    timestamp, timestamp_utc=normalized.get("timestamp"), normalized["timestamp_utc"]
+    now=pd.Timestamp.now(tz="UTC")
+    source_fields={"log_source", "source_type", "source_id", "recording_source", "source_timestamp", "ingested_at", "external_event_id"}
+   
+    if timestamp is None and "timestamp" not in event and not source_fields.intersection(event) and not any(
+        normalized.get(field) is not None for field in ("source_timestamp", "recording_source", "ingested_at")
+    ):
+        timestamp=timestamp_utc=now
+        normalized["source_timestamp"]=now
+   
+    ingested_at=normalize_source_metadata({"ingested_at": event.get("ingested_at")})["ingested_at"]
+    normalized["ingested_at"]=ingested_at if ingested_at is not None else now
 
-    known_fields={
-        "timestamp",
-        "timestamp_utc",
-        "event_data",
-        "username",
-        "ip_address",
-        "status",
-        "event_type",
-        "source_ip",
-        "log_source",
-        "raw_message",
-    }
-
+    columns=("timestamp", "timestamp_utc", *_LEGACY_EVENT_COLUMNS, *_EVENT_METADATA_COLUMNS, "event_data")
     payload=event.get("event_data")
     extra_data=parse_event_data(payload)
     malformed_text=isinstance(payload, str) and not extra_data and "".join(payload.split()) not in ("", "{}")
-    extra_data.update({key: value for key, value in event.items() if key not in known_fields})
+    extra_data.update({key: value for key, value in event.items() if key not in columns})
     if malformed_text:
-        # Keep malformed raw evidence without storing invalid JSON in the payload column.
         extra_data["_raw_event_data"]=payload
     event_json=json.dumps(json_safe_evidence(extra_data), allow_nan=False, default=str)
+    legacy_values=[json_safe_evidence(normalized.get(field)) for field in _LEGACY_EVENT_COLUMNS]
+    raw_message=legacy_values[-1]
+    if raw_message is not None and not isinstance(raw_message, str):
+        legacy_values[-1]=json.dumps(raw_message, allow_nan=False, default=str)
+    values=(str(timestamp), _utc_text(timestamp_utc), *legacy_values,
+            *(_metadata_sql_value(field, normalized[field]) for field in _EVENT_METADATA_COLUMNS), event_json)
 
     with get_connection() as connection:
-
-        connection.execute(
-            """ 
-            INSERT INTO security_events(
-                timestamp,
-                timestamp_utc,
-                username,
-                ip_address,
-                status,
-                event_type,
-                source_ip,
-                log_source,
-                raw_message,
-                event_data
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cursor=connection.execute(
+            f"""
+            INSERT INTO security_events({', '.join(columns)})
+            VALUES ({', '.join('?' for _ in columns)})
+            ON CONFLICT(source_type, source_id, external_event_id)
+            WHERE source_type IS NOT NULL AND source_id IS NOT NULL AND external_event_id IS NOT NULL
+            DO NOTHING
             """,
-            (
-                str(timestamp),
-                _utc_text(timestamp_utc),
-                *(json_safe_evidence(event.get(field)) for field in (
-                    "username", "ip_address", "status", "event_type", "source_ip", "log_source", "raw_message",
-                )),
-                event_json,
-            ),
+            values,
         )
+        return "inserted" if cursor.rowcount else "duplicate"
 
 def get_security_events():
 
@@ -365,7 +434,7 @@ def get_security_events():
             ORDER BY timestamp_utc DESC, id DESC
             """,
             connection,
-            parse_dates={"timestamp_utc": {"format": "ISO8601", "utc": True}},
+            parse_dates=_EVENT_DATE_COLUMNS,
         )
     return events
 
@@ -383,43 +452,63 @@ def get_security_events_after_id(event_id: int):
             """,
             connection,
             params=(event_id,),
-            parse_dates={"timestamp_utc": {"format": "ISO8601", "utc": True}},
+            parse_dates=_EVENT_DATE_COLUMNS,
         )
     return events
 
 
-def _get_events_in_window(start, end, *, include_start):
-    initialize_database()
+def _get_events_in_window(start, end, *, include_start, host_id=None, source_id=None, source_type=None):
     start_operator=">=" if include_start else ">"
+    filters=[f"timestamp_utc {start_operator} ?", "timestamp_utc <= ?"]
+    params=[_utc_text(start), _utc_text(end)]
+    for field, value in (("host_id", host_id), ("source_id", source_id)):
+        if value is not None:
+            identity=_identity_text(value)
+            if identity is None:
+                raise ValueError(f"{field} must be a nonblank string or an integer.")
+            filters.append(f"{field}=?")
+            params.append(identity)
+            
+    if source_type is not None:
+        normalized_type=normalize_source_metadata({"source_type": source_type})["source_type"]
+        if normalized_type is None:
+            raise ValueError("Invalid source_type.")
+        filters.append("source_type=?")
+        params.append(normalized_type)
+    initialize_database()
     with get_connection() as connection:
         return pd.read_sql_query(
             f"""
             SELECT * FROM security_events
-            WHERE timestamp_utc {start_operator} ? AND timestamp_utc <= ?
+            WHERE {' AND '.join(filters)}
             ORDER BY timestamp_utc ASC, id ASC
             """,
             connection,
-            params=(_utc_text(start), _utc_text(end)),
-            parse_dates={"timestamp_utc": {"format": "ISO8601", "utc": True}},
+            params=params,
+            parse_dates=_EVENT_DATE_COLUMNS,
         )
 
 
-def get_recent_events(minutes: int=10):
-    """Return events from the inclusive UTC lookback window, retaining raw timestamps."""
+def get_recent_events(minutes: int=10, *, host_id=None, source_id=None, source_type=None):
+    """Return an inclusive lookback window, optionally scoped by device and source."""
     duration=pd.Timedelta(minutes=minutes)
     if pd.isna(duration) or duration<pd.Timedelta(0):
         raise ValueError("Lookback minutes must be nonnegative.")
     end=pd.Timestamp.now(tz="UTC")
-    return _get_events_in_window(end-duration, end, include_start=True)
+    return _get_events_in_window(
+        end-duration, end, include_start=True, host_id=host_id, source_id=source_id, source_type=source_type,
+    )
 
 
-def get_events_since(start_time, end_time=None):
-    """Return events in (start, end]; treat naive bounds as host-local time."""
+def get_events_since(start_time, end_time=None, *, host_id=None, source_id=None, source_type=None):
+    """Return events in (start, end], optionally scoped by device and source."""
     start=_as_utc(start_time)
     end=pd.Timestamp.now(tz="UTC") if end_time is None else _as_utc(end_time)
     if pd.isna(start) or pd.isna(end) or start>end:
         raise ValueError("Invalid verification time range.")
-    return _get_events_in_window(start, end, include_start=False)
+    return _get_events_in_window(
+        start, end, include_start=False, host_id=host_id, source_id=source_id, source_type=source_type,
+    )
 
 
 def get_last_event_id(worker_name: str="analysis_worker"):
@@ -467,7 +556,6 @@ def save_last_event_id(event_id:int, worker_name:str="analysis_worker"):
         )
 
 def json_safe_evidence(value):
-    #keep missing and nonfinite metrics as JSON null without losing False or zero
     if isinstance(value, Mapping):
         return {key: json_safe_evidence(item) for key, item in value.items()}
     if isinstance(value, np.ndarray):
@@ -514,24 +602,32 @@ def save_or_update_alert(alert:dict):
     evidence_json=json.dumps(evidence, allow_nan=False) if evidence is not None else None
     observed_start=_utc_text(_as_utc(alert.get("observed_start")))
     observed_end=_utc_text(_as_utc(alert.get("observed_end")))
+    metadata=normalize_source_metadata(alert)
+    host_id, hostname, source_id, source_type, collector_host=(
+        _metadata_sql_value(field, metadata[field]) for field in _ALERT_METADATA_COLUMNS
+    )
 
     with get_connection() as connection:
-        # Serialize the lookup and update so two writers can't replace a newer snapshot.
+       
         connection.execute("BEGIN IMMEDIATE")
-        existing_alert=connection.execute(
-            """
-            SELECT id, first_seen, last_seen, timestamp
-            FROM security_alerts
-            WHERE category = ? AND title = ?
-            AND COALESCE(ip_address, '') = COALESCE (?, '')
-            AND status='Active'
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (
-                category, title, ip_address,
-            ),
-        ).fetchone()
+        existing_alert=None
+
+        if host_id is not None or hostname is not None or (source_id is None and source_type is None):
+            existing_alert=connection.execute(
+                """
+                SELECT id, first_seen, last_seen, timestamp
+                FROM security_alerts
+                WHERE category=? AND title=?
+                AND COALESCE(ip_address, '')=COALESCE(?, '')
+                AND host_id IS ? AND source_id IS ?
+                AND (host_id IS NOT NULL OR hostname COLLATE NOCASE IS ?)
+                AND source_type IS ?
+                AND status='Active'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (category, title, ip_address, host_id, source_id, hostname, source_type),
+            ).fetchone()
 
         if existing_alert is not None:
             alert_id, first_seen, last_seen, latest_snapshot=existing_alert
@@ -541,16 +637,18 @@ def save_or_update_alert(alert:dict):
             first_text=_utc_text(min(first, timestamp)) if pd.notna(first) else timestamp_text
             newest=max((value for value in (latest, last) if pd.notna(value)), default=pd.NaT)
             if pd.isna(newest) or timestamp>newest:
-                # Replace the complete snapshot, including fields that are now missing.
+            
                 connection.execute(
                     """
                     UPDATE security_alerts
                     SET timestamp=?, first_seen=?, last_seen=?, severity=?, description=?, risk_score=?,
-                        observed_start=?, observed_end=?, evidence=?, occurrence_count=occurrence_count+1
+                        observed_start=?, observed_end=?, evidence=?, occurrence_count=occurrence_count+1,
+                        hostname=COALESCE(?, hostname), source_type=COALESCE(?, source_type),
+                        collector_host=COALESCE(?, collector_host)
                     WHERE id=?
                     """,
                     (timestamp_text, first_text, timestamp_text, severity, description, risk_score,
-                     observed_start, observed_end, evidence_json, alert_id),
+                     observed_start, observed_end, evidence_json, hostname, source_type, collector_host, alert_id),
                 )
             else:
                 connection.execute(
@@ -578,9 +676,14 @@ def save_or_update_alert(alert:dict):
                 observed_end,
                 evidence,
                 occurrence_count,
-                status
+                status,
+                host_id,
+                hostname,
+                source_id,
+                source_type,
+                collector_host
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 timestamp_text,
@@ -597,6 +700,11 @@ def save_or_update_alert(alert:dict):
                 evidence_json,
                 1,
                 "Active",
+                host_id,
+                hostname,
+                source_id,
+                source_type,
+                collector_host,
             ),
         )
         return "inserted"
@@ -614,8 +722,17 @@ def _decode_evidence(value):
         return None
 
 
+def get_incident_evidence(alert_id: int):
+    
+    initialize_database()
+    with get_connection() as connection:
+        row=connection.execute("SELECT evidence FROM security_alerts WHERE id=?", (int(alert_id),)).fetchone()
+    if row is None:
+        raise ValueError(f"Incident {alert_id} does not exist.")
+    return _decode_evidence(row[0])
+
+
 def get_security_alerts():
-    """Return newest alerts first with evidence decoded into Python values."""
     initialize_database()
 
     with get_connection() as connection:
@@ -634,7 +751,7 @@ def mark_stale_alerts_inactive(minutes: int =15):
     initialize_database()
     current_time=pd.Timestamp.now(tz="UTC")
     cutoff_time=current_time-pd.Timedelta(minutes=minutes)
-    # Older alerts stored host-local timestamps without an offset.
+    
     local_cutoff=cutoff_time.to_pydatetime(warn=False).astimezone().replace(tzinfo=None)
 
     with get_connection() as connection:
@@ -663,10 +780,12 @@ def resolve_stale_alerts(minutes:int=15):
     
     return mark_stale_alerts_inactive(minutes)
 
-def save_incident_verification(alert_id:int, result:str, details:str, events_checked:int, fix_attempted_at=None):
+def save_incident_verification(
+    alert_id:int, result:str, details:str, events_checked:int, fix_attempted_at=None, *, checked_at=None,
+):
     initialize_database()
 
-    checked_at=_utc_text(pd.Timestamp.now(tz="UTC"))
+    checked_at=_utc_text(pd.Timestamp.now(tz="UTC") if checked_at is None else _as_utc(checked_at))
 
     with get_connection() as connection:
         alert_exists=connection.execute(
