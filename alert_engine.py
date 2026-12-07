@@ -4,8 +4,15 @@ from ipaddress import ip_address as parse_ip_address
 import numpy as np
 import pandas as pd
 
-from analyzer import anom_score, clean_logs, ip_activity
-from event_normalizer import SourceTimezones, normalize_events
+from analyzer import (
+    SCOPE_COLUMNS,
+    anom_score,
+    auth_anomaly_decision,
+    clean_logs,
+    device_partitions,
+    ip_activity,
+)
+from event_normalizer import SourceTimezones, normalize_events, normalize_source_metadata
 from firewall_analysis import analyze_firewall_activity
 from store_events import json_safe_evidence, save_or_update_alert
 from web_threats import analyze_web_activity
@@ -14,6 +21,7 @@ from web_threats import analyze_web_activity
 ALERT_COLUMNS=[
     "timestamp", "detected_at", "observed_start", "observed_end", "severity",
     "category", "title", "ip_address", "description", "risk_score", "evidence",
+    *SCOPE_COLUMNS,
 ]
 AUTH_EVENT_TYPES={"ssh_login", "vpn_login", "windows_login"}
 logger=logging.getLogger(__name__)
@@ -33,6 +41,7 @@ def _auth_ip(value):
 
 def _alert(row, category, title, severity, description, risk_score):
     detected_at=pd.Timestamp.now(tz="UTC")
+    metadata=normalize_source_metadata(row)
     return {
         "timestamp": detected_at,
         "detected_at": detected_at,
@@ -45,52 +54,91 @@ def _alert(row, category, title, severity, description, risk_score):
         "description": description,
         "risk_score": risk_score,
         "evidence": json_safe_evidence(row),
+        **{field: metadata[field] for field in SCOPE_COLUMNS},
     }
 
 
-def create_auth_alerts(
+class NoUsableAuthRecords(ValueError):
+    """Authentication input was present, but none of it could be analyzed."""
+
+
+def analyze_auth_activity(
     logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
-)->list[dict]:
+    trust_timestamp_utc:bool | None=None,
+)->pd.DataFrame:
     if logs.empty:
-        return []
+        return pd.DataFrame()
+
+    if trust_timestamp_utc is None:
+        trust_timestamp_utc="timestamp_utc" in logs.columns
 
     #legacy auth imports without a recorder used timezone-naive UTC
     auth_logs=normalize_events(
-        logs, source_timezones=source_timezones, local_recording_fallback=True, unlabelled_timezone="UTC",
+        logs,
+        source_timezones=source_timezones,
+        local_recording_fallback=True,
+        unlabelled_timezone="UTC",
+        trust_timestamp_utc=trust_timestamp_utc,
     )
     if "event_type" not in auth_logs.columns:
         raise ValueError("Missing required field column: event_type")
     auth_logs=auth_logs[auth_logs["event_type"].isin(AUTH_EVENT_TYPES)].copy()
     if auth_logs.empty:
-        return []
+        return pd.DataFrame()
 
-    if "timestamp" in auth_logs:
-        auth_logs["timestamp"]=auth_logs["timestamp_utc"]
+    auth_logs["timestamp"]=auth_logs["timestamp_utc"]
     cleaned=clean_logs(auth_logs)
     cleaned["ip_address"]=cleaned["ip_address"].map(_auth_ip)
     cleaned=cleaned.dropna(subset=["ip_address"]).copy()
     skipped=len(auth_logs)-len(cleaned)
     if cleaned.empty:
-        raise ValueError(
+        raise NoUsableAuthRecords(
             f"No usable authentication records ({skipped} rejected): "
             "check normalized timestamps, IP addresses, usernames, and statuses."
         )
     if skipped:
         logger.warning("Skipped %d of %d unusable authentication records", skipped, len(auth_logs))
-    results=anom_score(ip_activity(cleaned))
 
-    #keep the observation range and failed account names for each daily summary
-    cleaned["date"]=cleaned["timestamp"].dt.date
-    cleaned["failed_account"]=cleaned["username"].where(cleaned["status"].eq("failed"))
-    observations=cleaned.groupby(["ip_address", "date"], as_index=False).agg(
-        observed_start=("timestamp", "min"),
-        observed_end=("timestamp", "max"),
-        affected_accounts=("failed_account", lambda values: sorted(values.dropna().unique())),
+    summaries=[]
+    for _, device_logs in device_partitions(cleaned):
+        results=anom_score(ip_activity(device_logs))
+
+        #keep the observation range and failed account names for each daily summary
+        device_logs["date"]=device_logs["timestamp"].dt.date
+        device_logs["failed_account"]=device_logs["username"].where(device_logs["status"].eq("failed"))
+        observations=device_logs.groupby(["ip_address", "date"], as_index=False).agg(
+            observed_start=("timestamp", "min"),
+            observed_end=("timestamp", "max"),
+            affected_accounts=("failed_account", lambda values: sorted(values.dropna().unique())),
+        )
+        for field in ("observed_start", "observed_end"):
+            observations[field]=pd.to_datetime(observations[field], utc=True)
+
+        summaries.append(results.merge(
+            observations,
+            on=["ip_address", "date"],
+            how="left",
+            sort=False,
+            validate="one_to_one",
+        ))
+
+    if not summaries:
+        raise NoUsableAuthRecords(
+            "No authentication records contain usable device identities."
+        )
+
+    return pd.concat(summaries, ignore_index=True).sort_values(
+        "anomaly_score", ascending=False, kind="stable",
+    ).reset_index(drop=True)
+
+
+def create_auth_alerts(
+    logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
+    trust_timestamp_utc:bool | None=None,
+)->list[dict]:
+    results=analyze_auth_activity(
+        logs, source_timezones=source_timezones, trust_timestamp_utc=trust_timestamp_utc,
     )
-    for field in ("observed_start", "observed_end"):
-        observations[field]=pd.to_datetime(observations[field], utc=True)
-    results=results.merge(observations, on=["ip_address", "date"], how="left", sort=False)
-
     alerts=[]
     for row in results.to_dict("records"):
         brute_force=_decision(row.get("brute_force_potential"))
@@ -111,11 +159,12 @@ def create_auth_alerts(
             description=f"Failed logins were spread across multiple accounts. {activity} {peak}"
             alerts.append(_alert(row, "Authentication", "Possible Password Spray", "High",
                                  description, max(row["anomaly_score"], 3.0)))
-        if brute_force is not True and password_spray is not True and row["risk_level"] in ("Medium", "High"):
-            description=(f"Authentication anomaly score {row['anomaly_score']:.2f}; "
+        if brute_force is not True and password_spray is not True and auth_anomaly_decision(row) is True:
+            score=row["statistical_anomaly_score"]
+            description=(f"Authentication anomaly score {score:.2f}; "
                          f"{row['off_hour_attempts']} attempts occurred off-hours. {activity} {peak}")
             alerts.append(_alert(row, "Authentication", "Unusual Authentication Activity", row["risk_level"],
-                                 description, row["anomaly_score"]))
+                                 description, score))
     return alerts
 
 
@@ -123,10 +172,13 @@ def create_auth_alerts(
 
 def create_firewall_alerts(
     logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
+    trust_timestamp_utc:bool | None=None,
 )->list[dict]:
     if logs.empty:
         return []
-    results=analyze_firewall_activity(logs, source_timezones=source_timezones)
+    results=analyze_firewall_activity(
+        logs, source_timezones=source_timezones, trust_timestamp_utc=trust_timestamp_utc,
+    )
     alerts=[]
     for row in results.to_dict("records"):
         port_scan=_decision(row.get("possible_port_scan"))
@@ -150,8 +202,11 @@ def create_firewall_alerts(
 
 def create_web_alerts(
     logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
+    trust_timestamp_utc:bool | None=None,
 )->list[dict]:
-    results=analyze_web_activity(logs, source_timezones=source_timezones)
+    results=analyze_web_activity(
+        logs, source_timezones=source_timezones, trust_timestamp_utc=trust_timestamp_utc,
+    )
     alerts=[]
     for row in results.to_dict("records"):
         if _decision(row.get("possible_auth_probe")) is True:
@@ -172,10 +227,13 @@ def create_web_alerts(
 #combine and configure alerts
 def generate_alerts(
     logs:pd.DataFrame, *, source_timezones:SourceTimezones | None=None,
+    trust_timestamp_utc:bool | None=None,
 )->pd.DataFrame:
     alerts=[]
     for analyze in (create_auth_alerts, create_firewall_alerts, create_web_alerts):
-        alerts.extend(analyze(logs, source_timezones=source_timezones))
+        alerts.extend(analyze(
+            logs, source_timezones=source_timezones, trust_timestamp_utc=trust_timestamp_utc,
+        ))
 
     alert_df=pd.DataFrame(alerts, columns=ALERT_COLUMNS)
     if alert_df.empty:
