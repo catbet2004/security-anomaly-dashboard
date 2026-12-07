@@ -10,8 +10,9 @@ import pandas as pd
 from analyzer import (
     BRUTE_FORCE_FAILURE_THRESHOLD, BRUTE_FORCE_MAX_ACCOUNTS,
     MEDIUM_ANOMALY_THRESHOLD, PASSWORD_SPRAY_ACCOUNT_THRESHOLD,
+    SCOPE_COLUMNS, device_scope_key,
 )
-from event_normalizer import normalize_event, parse_event_data
+from event_normalizer import normalize_event, normalize_source_metadata, parse_event_data
 from firewall_analysis import PORT_SCAN_THRESHOLD, REPEATED_BLOCKS_THRESHOLD, SENSITIVE_PORTS
 from store_events import json_safe_evidence
 from web_threats import AUTH_PROBE_THRESHOLD, PATH_SCAN_THRESHOLD, REQUEST_RATE_THRESHOLD, SENSITIVE_PATH_THRESHOLD
@@ -320,14 +321,14 @@ def _trigger_conflicts(title, evidence, metric, lists, rejected_lists):
 
 
 def _metric_conflicts(category, metric):
-    """Compare values from the same observation scope, not across day boundaries."""
+    #check metric bounds within the same scope
     bounds = {
         "Authentication": (
             ("failed_attempts", "total_attempts"), ("successful_attempts", "total_attempts"),
             ("off_hour_attempts", "total_attempts"), ("unique_users", "total_attempts"),
             ("unique_failed_users", "unique_users"), ("unique_failed_users", "failed_attempts"),
             ("statistical_anomaly_score", "anomaly_score"),
-            # Auth's five-minute peak may include failures from the preceding UTC day.
+            
         ),
         "Firewall": (
             ("max_blocks_5min", "total_blocks"),
@@ -453,7 +454,7 @@ def _interpret_evidence(incident, rule):
         if not trigger_detail:
             trigger_detail.append("Recorded trigger metrics are unavailable; the alert title alone does not confirm the threshold was met.")
 
-    # Check optional analyzer metrics too, even when they are not used by this rule.
+    #check optional analyzer metrics too, even when they are not used by this rule.
     for key in NUMERIC_METRIC_KINDS.keys() & evidence.keys():
         metric(key)
     if invalid_metrics:
@@ -517,15 +518,41 @@ def _remediation_classification(rule, context, confirmed):
     return "Investigation Required", "The recorded evidence supports investigating this alert, but does not establish a need for configuration changes."
 
 
-def assess_remediation(incident: Mapping, *, confirmed_remediation_required: bool = False) -> dict:
-    """Return the v1 remediation response for a stored alert without making changes.
+def _device_context(incident, context):
+    metadata = normalize_source_metadata(incident)
+    scope = device_scope_key(incident)
+    evidence = context["evidence"]
+    evidence_has_identity = any(
+        _supplied(evidence.get(field))
+        for field in ("source_type", "source_id", "host_id", "hostname")
+    )
+    issue = None
+    if scope is None:
+        issue = "invalid_device_identity"
+        label = "Unidentified monitored device"
+        context["notes"].append("The incident has no usable device and source identity.")
+    elif evidence_has_identity and device_scope_key(evidence) != scope:
+        issue = "evidence_scope_mismatch"
+        label = "Device attribution requires review"
+        message = "Recorded evidence has a different or incomplete device scope compared with the incident."
+        context["notes"].append(message)
+        context["conflicts"].append(message)
+        context["contradictory"] = True
+    elif scope[2] == "legacy":
+        label = "Legacy single-device stream (physical device unconfirmed)"
+        context["notes"].append("Physical device identity is unconfirmed for this legacy incident.")
+    else:
+        label = f"{metadata['hostname'] or scope[3]} ({scope[2]}: {scope[3]})"
+        if not evidence_has_identity:
+            context["notes"].append(
+                "The evidence payload does not separately record device identity; attribution relies on the stored incident."
+            )
+    if issue:
+        context["incomplete"] = True
+    return metadata, scope, label, issue
 
-    Keep incident_id, why_triggered, evidence_assessment, and recommendations as
-    canonical API fields. incident_status is the stored lifecycle state;
-    remediation_status is analyst guidance, not an incident status update.
-    Only pass confirmed_remediation_required=True after independently confirming
-    that corrective action is needed. An alert, even High severity, cannot do that.
-    """
+
+def assess_remediation(incident: Mapping, *, confirmed_remediation_required: bool = False) -> dict:
     title, category = _text(incident.get("title")), _text(incident.get("category"))
     source = _text(incident.get("ip_address"))
     try:
@@ -537,29 +564,60 @@ def assess_remediation(incident: Mapping, *, confirmed_remediation_required: boo
     if reason:
         rule = None
     context = _interpret_evidence(incident, rule)
+    metadata, scope, device_label, device_issue = _device_context(incident, context)
     incident_id = _incident_id(incident.get("id"))
-    verification_reason = reason or ("invalid_incident_id" if incident_id is None else "invalid_ip" if source is None else None)
+    verification_reason = reason or (
+        "invalid_incident_id" if incident_id is None else "invalid_ip" if source is None else device_issue
+    )
     eligible = verification_reason is None
-    remediation_status, remediation_status_reason = _remediation_classification(rule, context, confirmed_remediation_required)
+    if device_issue:
+        remediation_status = "Insufficient Evidence"
+        remediation_status_reason = "Confirm which monitored device the evidence belongs to before deciding on corrective action."
+    else:
+        remediation_status, remediation_status_reason = _remediation_classification(
+            rule, context, confirmed_remediation_required,
+        )
     explanation = rule.meaning if rule else "No validated incident-specific rule matches this title and category. Review the source records before drawing conclusions."
     explanation += f" Recorded source IP: {source or 'unavailable'}. This alert does not confirm compromise or observed damage."
+    deployment = metadata["source_type"] or "unknown source"
+    if metadata["source_id"] is not None:
+        deployment += f" (source ID: {metadata['source_id']})"
+    review_attribution = device_issue is not None or scope[2] == "legacy"
+    device_check = (
+        f"Confirm the monitored device and its source deployment ({deployment} recorded)."
+        if review_attribution else f"Investigate the monitored device {device_label} in the {deployment} deployment."
+    )
+    if metadata["collector_host"]:
+        device_check += f" Collector: {metadata['collector_host']} (records collector, not the monitored device)."
+    device_check += " The source IP identifies the origin of the activity, not the monitored device."
     verification = {
         "eligible": eligible,
         "reason_code": verification_reason or "eligible",
         "workflow": "verify_incident" if eligible else None,
         "activity": (f"Use one-click verification for the stored incident to recheck the activity window. {rule.activity_check}"
                      if eligible else "One-click verification requires a supported title and category, a valid incident ID, "
-                     "and a valid source IP. Review the activity manually." + (f" {rule.activity_check}" if rule else "")),
-        "configuration": rule.control_check if rule else "Ask the control owner to verify the intended settings and test them independently.",
+                     "a valid source IP, and a usable device scope with no conflicting evidence. Review the activity manually."
+                     + (f" {rule.activity_check}" if rule and not device_issue else "")),
+        "configuration": (
+            "Confirm the monitored device before checking its controls." if review_attribution else
+            rule.control_check if rule else "Ask the control owner to verify the intended settings and test them independently."
+        ),
         "limitation": ("Not Detected means the rule was not observed in the checked activity; it does not establish successful remediation. "
                        "A recent window can include the original activity. Verify applied security controls independently."),
     }
+    if scope is not None and scope[2] == "legacy":
+        verification["limitation"] += " The legacy stream does not establish physical device identity."
+    verification["limitation"] += " Stored events alone do not confirm complete collector coverage."
     if rule and category == "Firewall":
         verification["limitation"] += " Continued blocked connections may show the firewall is protecting the service."
     shared_source_check = "Confirm whether the address belongs to a shared proxy, VPN, or NAT gateway; an IP alone does not identify a person."
     return json_safe_evidence({
         "schema_version": REMEDIATION_SCHEMA_VERSION,
         "incident_id": incident_id, "title": title, "category": category, "ip_address": source,
+        **{field: metadata[field] for field in SCOPE_COLUMNS},
+        "device_label": device_label, "device_issue": device_issue,
+        "monitored_device": device_label,
+        "device_identity_status": device_issue or ("legacy" if scope[2] == "legacy" else "identified"),
         "severity": _text(incident.get("severity")), "risk_score": _number(incident.get("risk_score"), kind="score"),
         "incident_status": _text(incident.get("status")),
         "remediation_status": remediation_status,
@@ -567,7 +625,11 @@ def assess_remediation(incident: Mapping, *, confirmed_remediation_required: boo
         "supported": rule is not None, "reason_code": reason or "supported_incident",
         "observed_start": context["observed_start"], "observed_end": context["observed_end"],
         "explanation": explanation,
-        "why_triggered": {"rule": rule.threshold if rule else None, "observed": context["trigger_detail"]},
+        "why_triggered": {
+            "rule": rule.threshold if rule else None,
+            "observed": (["Confirm device attribution before relying on the recorded trigger metrics."]
+                         if device_issue else context["trigger_detail"]),
+        },
         "evidence": context["evidence"],
         "evidence_assessment": {key: context[key] for key in (
             "status", "partial_day", "provisional", "incomplete", "contradictory", "conflicts",
@@ -585,11 +647,18 @@ def assess_remediation(incident: Mapping, *, confirmed_remediation_required: boo
             "how_to_distinguish": [rule.investigation if rule else "Check the activity against the approved scope and operational schedules.", shared_source_check],
         },
         "recommendations": {
-            "investigation": [_evidence_review(category if rule else None, context, title),
-                              rule.investigation if rule else "Confirm the incident category, original events, and relevant control owner.",
-                              shared_source_check],
-            "potential_remediation": [rule.remediation if rule else "Confirm a control gap before proposing any change.",
-                                      "Obtain authorization before disruptive changes; keep effective controls in place unless a change is justified."],
+            "investigation": [
+                device_check,
+                (_evidence_review(category if rule else None, context, title) if not device_issue else
+                 "Review original records to establish which device the evidence belongs to."),
+                rule.investigation if rule else "Confirm the incident category, original events, and relevant control owner.",
+                shared_source_check,
+            ],
+            "potential_remediation": [
+                "Do not make device-specific changes until attribution is confirmed." if review_attribution else
+                rule.remediation if rule else "Confirm a control gap before proposing any change.",
+                "Obtain authorization before disruptive changes; keep effective controls in place unless a change is justified.",
+            ],
         },
         "automated_fix_available": False,
         "automation_reason": ("Logs alone cannot establish authorization, exposure, or operational impact. "
