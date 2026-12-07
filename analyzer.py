@@ -1,14 +1,40 @@
 from collections import Counter, deque
 from itertools import groupby
+import logging
 
 import numpy as np
 import pandas as pd
 
+from event_normalizer import normalize_events, normalize_source_metadata
+
+
+BRUTE_FORCE_FAILURE_THRESHOLD=5
+BRUTE_FORCE_MAX_ACCOUNTS=2
+PASSWORD_SPRAY_ACCOUNT_THRESHOLD=5
+MEDIUM_ANOMALY_THRESHOLD=1.5
+HIGH_ANOMALY_THRESHOLD=3.0
+AUTH_ANOMALY_WEIGHTS={
+     "failed_attempts": 1.0,
+     "unique_users": 0.75,
+     "max_failed_5min": 1.0,
+     "off_hour_attempts": 0.50,
+}
 
 REQUIRED_COLUMNS={
     "timestamp","username","ip_address","status"
 }
-#loads records from CSV file
+
+SCOPE_COLUMNS=(
+     "source_type",
+     "source_id",
+     "host_id",
+     "hostname",
+     "collector_host",
+)
+
+logger=logging.getLogger(__name__)
+
+
 def load_logs(file_path:str)->pd.DataFrame:
     try:
         logs=pd.read_csv(file_path)
@@ -17,38 +43,41 @@ def load_logs(file_path:str)->pd.DataFrame:
             f"File not found: {file_path}"
         ) from error
     except pd.errors.EmptyDataError as error:
-            raise ValueError("The CSV file is empty.") from error
+        raise ValueError("The CSV file is empty.") from error
     except pd.errors.ParserError as error:
-         raise ValueError("The file could not be read.") from error
+        raise ValueError("The file could not be read.") from error
+
     return logs
 
-#check data has all required cols
+
 def validate_cols(logs:pd.DataFrame)->None:
      missing_cols=REQUIRED_COLUMNS - set(logs.columns)
 
      if missing_cols:
           missing=", ".join(sorted(missing_cols))
 
-          raise ValueError(f"These columns are missing in your CSV file: {missing} ")   
+          raise ValueError(f"These columns are missing in your CSV file: {missing} ")
 
-#cleans records before analyzing
-def clean_logs(logs:pd.DataFrame)-> pd.DataFrame:
+
+def clean_logs(logs:pd.DataFrame, *, source_timezones=None)->pd.DataFrame:
      clean=logs.copy()
-
-     clean.columns=(clean.columns.str.strip().str.lower())
+     clean.columns=clean.columns.str.strip().str.lower()
 
      validate_cols(clean)
 
-     clean["username"]=(clean["username"].astype("string").str.strip().str.lower())
-     clean["ip_address"]=(clean["ip_address"].astype("string").str.strip())
-     clean["status"]=(clean["status"].astype("string").str.strip().str.lower())
-     clean["timestamp"]=(clean["timestamp"].astype("string").str.strip())
-     # Normalize offsets to UTC, then match store_events' timezone-naive timestamps.
-     clean["timestamp"]=pd.to_datetime(
-          clean["timestamp"], format="mixed", errors="coerce", utc=True,
-     ).dt.tz_localize(None)
+     clean=normalize_events(
+          clean,
+          source_timezones=source_timezones,
+          unlabelled_timezone="UTC",
+          trust_timestamp_utc="timestamp_utc" in clean.columns,
+     )
 
-     clean=clean.replace("",pd.NA) #empty strings into missing vals
+     clean["username"]=clean["username"].astype("string").str.strip().str.lower()
+     clean["ip_address"]=clean["ip_address"].astype("string").str.strip()
+     clean["status"]=clean["status"].astype("string").str.strip().str.lower()
+     clean["timestamp"]=clean["timestamp_utc"].dt.tz_localize(None)
+
+     clean=clean.replace("", pd.NA)
 
      clean=clean.dropna(subset=[
           "timestamp", "username", "ip_address", "status"
@@ -56,12 +85,59 @@ def clean_logs(logs:pd.DataFrame)-> pd.DataFrame:
 
      clean=clean[clean["status"].isin(["success", "failed"])]
 
-     clean=clean.reset_index(drop=True)
+     return clean.reset_index(drop=True)
 
-     return clean
+
+def device_partitions(events:pd.DataFrame):
+     groups={}
+     skipped=0
+
+     for position, row in enumerate(events.to_dict("records")):
+          meta=normalize_source_metadata(row)
+          source_type=meta["source_type"]
+          source_id=None if meta["source_id"] is None else str(meta["source_id"])
+          host_id=None if meta["host_id"] is None else str(meta["host_id"])
+          hostname=meta["hostname"]
+
+          if source_type in ("elasticsearch", "wazuh") and source_id is None:
+               skipped+=1
+               continue
+
+          if host_id is not None:
+               host_key=("id", host_id)
+          elif hostname is not None:
+               host_key=("hostname", hostname.lower())
+          elif source_type in (None, "local") and source_id is None:
+               host_key=("legacy", None)
+          else:
+               skipped+=1
+               continue
+
+          key=(source_type, source_id, *host_key)
+          scope={
+               "source_type": source_type,
+               "source_id": source_id,
+               "host_id": host_id,
+               "hostname": hostname if host_id is not None or hostname is None else hostname.lower(),
+               "collector_host": meta["collector_host"],
+          }
+
+          if key not in groups:
+               groups[key]=(scope, [])
+
+          groups[key][1].append(position)
+
+     if skipped:
+          logger.warning(
+               "Excluded %s events or summaries with incomplete device identity",
+               skipped,
+          )
+
+     for scope, positions in groups.values():
+          yield scope, events.iloc[positions].copy()
+
 
 def _daily_failure_bursts(failures: pd.DataFrame):
-     """Yield daily burst stats for one IP, using each window's end date."""
      window=deque()
      user_counts=Counter()
      current_date=None
@@ -70,7 +146,6 @@ def _daily_failure_bursts(failures: pd.DataFrame):
      five_minutes=pd.Timedelta(minutes=5)
      events=failures[["timestamp", "username"]].itertuples(index=False, name=None)
 
-     # Evaluate after all failures at a timestamp so ties are order-independent.
      for timestamp, batch in groupby(events, key=lambda event: event[0]):
           date=timestamp.date()
           if date!=current_date:
@@ -79,7 +154,6 @@ def _daily_failure_bursts(failures: pd.DataFrame):
                current_date=date
                max_failed=0
                brute_force=False
-               # Keep the active window so failures just before midnight still count.
 
           cutoff=timestamp-five_minutes
           while window and window[0][0]<=cutoff:
@@ -93,14 +167,14 @@ def _daily_failure_bursts(failures: pd.DataFrame):
                user_counts[event[1]]+=1
 
           max_failed=max(max_failed, len(window))
-          if len(window)>=5 and len(user_counts)<=2:
+          if len(window)>=BRUTE_FORCE_FAILURE_THRESHOLD and len(user_counts)<=BRUTE_FORCE_MAX_ACCOUNTS:
                brute_force=True
 
      if current_date is not None:
           yield current_date, max_failed, brute_force
 
-#summarize IP login activity
-def ip_activity(logs:pd.DataFrame)->pd.DataFrame:
+
+def _ip_activity_single_device(logs:pd.DataFrame)->pd.DataFrame:
 
      analysis=logs.copy()
 
@@ -109,7 +183,6 @@ def ip_activity(logs:pd.DataFrame)->pd.DataFrame:
      ).astype(int)
      analysis["failed_username"]=analysis["username"].where(analysis["failed"].eq(1))
 
-     #mark login attempts during sus times
      analysis["date"]=analysis["timestamp"].dt.date
      analysis["hour"]=analysis["timestamp"].dt.hour
      analysis["off_hours"]=(((analysis["hour"]<6)|(analysis["hour"]>=22)).astype(int))
@@ -145,9 +218,28 @@ def ip_activity(logs:pd.DataFrame)->pd.DataFrame:
      ).round(1)
 
      ip_sum["brute_force_potential"]=ip_sum.pop("brute_force").eq(True)
-     ip_sum["password_spray_potential"]=ip_sum["unique_failed_users"].ge(5)
+     ip_sum["password_spray_potential"]=ip_sum["unique_failed_users"].ge(PASSWORD_SPRAY_ACCOUNT_THRESHOLD)
 
      return ip_sum
+
+
+def ip_activity(logs:pd.DataFrame)->pd.DataFrame:
+     summaries=[]
+
+     for scope, device_logs in device_partitions(logs):
+          summary=_ip_activity_single_device(device_logs)
+          for field, value in scope.items():
+               summary[field]=value
+          summaries.append(summary)
+
+     if summaries:
+          return pd.concat(summaries, ignore_index=True)
+
+     empty=_ip_activity_single_device(logs.iloc[:0])
+     for field in SCOPE_COLUMNS:
+          empty[field]=pd.Series(dtype=object)
+     return empty
+
 
 def non_neg_score(values: pd.Series)->np.ndarray:
      nums=values.to_numpy(dtype=float)
@@ -160,33 +252,37 @@ def non_neg_score(values: pd.Series)->np.ndarray:
 
      return np.maximum(score,0)
 
-def anom_score(ip_sum: pd.DataFrame)-> pd.DataFrame:
+def auth_anomaly_decision(row):
+     risk, score=row.get("risk_level"), row.get("statistical_anomaly_score")
+     if not isinstance(risk, str) or risk not in ("Low", "Medium", "High"):
+          return None
+     if not isinstance(score, (int, float, np.integer, np.floating)) or not np.isfinite(score):
+          return None
+     return bool(risk in ("Medium", "High") and score>=MEDIUM_ANOMALY_THRESHOLD)
+
+
+def _anom_score_single_device(ip_sum:pd.DataFrame)->pd.DataFrame:
      score=ip_sum.copy()
      if score.empty:
+          score["statistical_anomaly_score"]=pd.Series(dtype=float)
           score["anomaly_score"]=pd.Series(dtype=float)
           score["suspicious"]=pd.Series(dtype=bool)
           score["risk_level"]=pd.Series(dtype="string")
           return score
 
-     fails_score=non_neg_score(score["failed_attempts"])
-     sus_users=non_neg_score(score["unique_users"])
-     fast_score=non_neg_score(score["max_failed_5min"])
-     sus_hour_score=non_neg_score(score["off_hour_attempts"])
-
-     #total score
-     score["anomaly_score"]=(
-          fails_score+(sus_users*0.75)+fast_score+(sus_hour_score*0.50)
+     score["statistical_anomaly_score"]=sum(
+          non_neg_score(score[field])*weight for field, weight in AUTH_ANOMALY_WEIGHTS.items()
      )
+     score["anomaly_score"]=score["statistical_anomaly_score"]
 
      score.loc[score["brute_force_potential"], "anomaly_score"]+=1.0
 
      score.loc[score["password_spray_potential"], "anomaly_score"]+=1.0
 
-     # The alert engine treats either authentication rule as High severity.
      rule_detected=score["brute_force_potential"] | score["password_spray_potential"]
      conditions=[
-          rule_detected | (score["anomaly_score"]>=3.0),
-          score["anomaly_score"]>=1.5,
+          rule_detected | (score["anomaly_score"]>=HIGH_ANOMALY_THRESHOLD),
+          score["anomaly_score"]>=MEDIUM_ANOMALY_THRESHOLD,
      ]
      lvls=[
           "High",
@@ -196,16 +292,23 @@ def anom_score(ip_sum: pd.DataFrame)-> pd.DataFrame:
      score["suspicious"]=risk_level!="Low"
      score["risk_level"]=risk_level
 
-     #most sus goes first
      return score.sort_values(
           by="anomaly_score",
           ascending=False,
      ).reset_index(drop=True)
 
 
+def anom_score(ip_sum:pd.DataFrame)->pd.DataFrame:
+     scores=[
+          _anom_score_single_device(device_summary)
+          for _, device_summary in device_partitions(ip_sum)
+     ]
 
+     if not scores:
+          return _anom_score_single_device(ip_sum.iloc[:0])
 
-
-
-     
+     return pd.concat(scores, ignore_index=True).sort_values(
+          by="anomaly_score",
+          ascending=False,
+     ).reset_index(drop=True)
 
