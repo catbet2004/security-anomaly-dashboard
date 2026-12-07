@@ -7,7 +7,8 @@ from ipaddress import ip_address
 import pandas as pd
 
 from alert_engine import AUTH_EVENT_TYPES, generate_alerts
-from event_normalizer import SourceTimezones, normalize_events
+from analyzer import device_partitions
+from event_normalizer import SourceTimezones, normalize_events, normalize_source_metadata
 from store_events import (
     get_events_since,
     get_last_event_id,
@@ -38,7 +39,7 @@ class PendingBatch:
     unsaved_alerts: deque
 
     def save(self):
-        # Keep acknowledged saves out of retries if a later alert or the checkpoint fails.
+        #don't retry saved alerts
         if self.unsaved_alerts:
             newest_observations = _active_observations()
             inactive_cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=ALERT_INACTIVE_MINUTES)
@@ -48,8 +49,7 @@ class PendingBatch:
             key = _alert_key(alert)
             active_end = newest_observations.get(key)
             if observed_end < inactive_cutoff:
-                # The alert store always inserts Active incidents. Report historical hits
-                # without opening or refreshing an incident that would look current.
+                # log old hits without opening alerts
                 logger.info("Historical finding not opened as Active: %s (%s), observed %s to %s",
                             alert["title"], alert["ip_address"], alert["observed_start"], observed_end)
             elif active_end is not None and observed_end < active_end:
@@ -73,6 +73,29 @@ def _canonical_ip(value):
         return None
 
 
+def _scope_key(record):
+    meta = normalize_source_metadata(record)
+    source_type = meta["source_type"]
+    source_id = meta["source_id"]
+    host_id = meta["host_id"]
+    hostname = meta["hostname"]
+    source_id = str(source_id) if source_id is not None else None
+
+    if source_type in ("elasticsearch", "wazuh") and source_id is None:
+        return None
+
+    #use host ID before hostname
+    if host_id is not None:
+        return source_type, source_id, "id", str(host_id)
+    if hostname is not None:
+        return source_type, source_id, "hostname", hostname.lower()
+
+    #allow old local logs
+    if source_type in (None, "local") and source_id is None:
+        return source_type, source_id, "legacy", None
+    return None
+
+
 def _usable_logs(events):
     logs = normalize_events(events, trust_timestamp_utc=True)
     logs["timestamp"] = logs["timestamp_utc"]
@@ -85,11 +108,19 @@ def _usable_logs(events):
         logs["username"].astype("string").str.strip().fillna("").ne("")
         & logs["status"].astype("string").str.strip().str.lower().isin(("success", "failed"))
     )
-    usable = logs["timestamp_utc"].notna() & logs["ip_address"].notna() & (~is_auth | valid_auth)
+    scopes = pd.Series(
+        [_scope_key(row) for row in logs.to_dict("records")], index=logs.index, dtype=object,
+    )
+    usable = (
+        logs["timestamp_utc"].notna()
+        & logs["ip_address"].notna()
+        & (~is_auth | valid_auth)
+        & scopes.notna()
+    )
     unsupported = categories.isna()
     rejected = ~unsupported & ~usable
     uncertain_auth = (is_auth & rejected) | event_types.eq("")
-    return logs.loc[usable & ~unsupported].copy(), rejected, unsupported, uncertain_auth
+    return logs.loc[usable & ~unsupported].copy(), rejected, unsupported, uncertain_auth, scopes
 
 
 def _observation_windows(timestamps, now):
@@ -103,7 +134,7 @@ def _observation_windows(timestamps, now):
 
 
 def _alert_key(alert):
-    return alert["category"], alert["title"], alert["ip_address"]
+    return _scope_key(alert), alert["category"], alert["title"], alert["ip_address"]
 
 
 def _active_observations():
@@ -138,8 +169,8 @@ def _annotate_auth_scope(alert, start, end, uncertain_auth_count):
 
 
 def _directly_updated(alert, new_by_source):
-    category, title, source = _alert_key(alert)
-    timestamps = new_by_source.get((category, source))
+    scope, category, title, source = _alert_key(alert)
+    timestamps = new_by_source.get((scope, category, source))
     if timestamps is None:
         return False
     observed_start, observed_end = alert["observed_start"], alert["observed_end"]
@@ -152,23 +183,33 @@ def _affected_alerts(logs, last_event_id, source_timezones):
     new_logs = logs.loc[logs["id"].gt(last_event_id)]
     if new_logs.empty:
         return []
-    categories = new_logs["event_type"].map(EVENT_CATEGORIES)
-    new_by_source = {
-        key: group["timestamp_utc"] for key, group in new_logs.groupby([categories, "ip_address"])
-    }
-    alerts = generate_alerts(logs, source_timezones=source_timezones).to_dict("records")
+    new_by_source = {}
+    new_auth_sources = {}
+    for scope, device_logs in device_partitions(new_logs):
+        key = _scope_key(scope)
+        categories = device_logs["event_type"].map(EVENT_CATEGORIES)
+        for (category, source), group in device_logs.groupby([categories, "ip_address"]):
+            new_by_source[(key, category, source)] = group["timestamp_utc"]
+        new_auth_sources[key] = set(device_logs.loc[categories.eq("Authentication"), "ip_address"])
+
+    alerts = generate_alerts(
+        logs, source_timezones=source_timezones, trust_timestamp_utc=True,
+    ).to_dict("records")
     affected = []
     peer_candidates = []
-    new_auth_sources = set(new_logs.loc[categories.eq("Authentication"), "ip_address"])
     for alert in alerts:
         if _directly_updated(alert, new_by_source):
             affected.append(alert)
         elif (alert["title"] == AUTH_ANOMALY_TITLE
-              and new_auth_sources.difference({alert["ip_address"]})):
+              and new_auth_sources.get(_scope_key(alert), set()).difference({alert["ip_address"]})):
             peer_candidates.append(alert)
 
     if peer_candidates:
-        baseline = generate_alerts(logs.loc[logs["id"].le(last_event_id)], source_timezones=source_timezones)
+        baseline = generate_alerts(
+            logs.loc[logs["id"].le(last_event_id)],
+            source_timezones=source_timezones,
+            trust_timestamp_utc=True,
+        )
 
         def summary_key(alert):
             return (*_alert_key(alert), alert["evidence"].get("date"))
@@ -187,18 +228,18 @@ def _affected_alerts(logs, last_event_id, source_timezones):
 def _prepare_batch(new_events, last_event_id, source_timezones):
     newest_event_id = int(new_events["id"].max())
     now = pd.Timestamp.now(tz="UTC")
-    new_logs, unusable, unsupported, uncertain_auth = _usable_logs(new_events)
+    new_logs, unusable, unsupported, uncertain_auth, new_scopes = _usable_logs(new_events)
     missing_time = new_events["timestamp_utc"].isna()
     missing_utc = int(missing_time.sum())
-    # Undated auth candidates cannot be placed in any one window, but could affect any comparison.
-    unplaced_auth_count = int((uncertain_auth & missing_time).sum())
+    #count undated auth only for its device
+    unplaced_auth = uncertain_auth & missing_time
     future = new_logs["timestamp_utc"].gt(now)
     if missing_utc:
         logger.warning("Skipping %d event(s) without a normalized UTC timestamp through ID %d",
                        missing_utc, newest_event_id)
     if unusable.any():
-        logger.warning("%d new supported event(s) are unusable (invalid timestamp, source IP or auth fields)",
-                       unusable.sum())
+        logger.warning("%d new supported event(s) are unusable "
+                       "(invalid timestamp, source IP, auth fields or device identity)", unusable.sum())
     if unsupported.any():
         logger.warning("Ignoring %d event(s) with unsupported or unclassifiable event types through ID %d",
                        unsupported.sum(), newest_event_id)
@@ -209,16 +250,24 @@ def _prepare_batch(new_events, last_event_id, source_timezones):
     new_logs = new_logs.loc[~future]
     alerts_by_key = {}
     incomplete_context = False
-    for start, end in _observation_windows(new_logs["timestamp_utc"], now):
-        context = get_events_since(start, end)
-        logs, rejected, _, uncertain_context_auth = _usable_logs(context.loc[context["id"].le(newest_event_id)])
-        incomplete_context |= bool(rejected.any() or uncertain_context_auth.any())
-        uncertain_auth_count = unplaced_auth_count + int(uncertain_context_auth.sum())
-        for alert in _affected_alerts(logs, last_event_id, source_timezones):
-            key = _alert_key(alert)
-            previous = alerts_by_key.get(key)
-            if previous is None or alert["observed_end"] > previous["observed_end"]:
-                alerts_by_key[key] = _annotate_auth_scope(alert, start, end, uncertain_auth_count)
+    for scope, device_logs in device_partitions(new_logs):
+        scope_key = _scope_key(scope)
+        unplaced_auth_count = int((unplaced_auth & new_scopes.map(lambda key: key == scope_key)).sum())
+        for start, end in _observation_windows(device_logs["timestamp_utc"], now):
+            # load context for this window
+            context = get_events_since(start, end)
+            logs, rejected, _, uncertain_context_auth, context_scopes = _usable_logs(
+                context.loc[context["id"].le(newest_event_id)]
+            )
+            same_device = context_scopes.map(lambda key: key == scope_key)
+            logs = logs.loc[same_device.reindex(logs.index)]
+            incomplete_context |= bool((same_device & (rejected | uncertain_context_auth)).any())
+            uncertain_auth_count = unplaced_auth_count + int((same_device & uncertain_context_auth).sum())
+            for alert in _affected_alerts(logs, last_event_id, source_timezones):
+                key = _alert_key(alert)
+                previous = alerts_by_key.get(key)
+                if previous is None or alert["observed_end"] > previous["observed_end"]:
+                    alerts_by_key[key] = _annotate_auth_scope(alert, start, end, uncertain_auth_count)
 
     if unusable.any() or missing_utc or future.any() or incomplete_context:
         logger.warning("Analysis through event ID %d used incomplete evidence; %d qualifying incident(s)",
